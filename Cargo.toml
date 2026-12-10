@@ -2,5 +2,38 @@
 name = "opendesk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.97"
+description = "远程桌面操作工具（Rust + Bevy）"
+readme = "README.md"
 
 [dependencies]
+anyhow = "1.0"
+crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[dependencies.bevy]
+version = "0.20.1"
+default-features = false
+features = [
+    "2d",
+    "ui",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "bevy_render",
+    "default_font",
+]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
