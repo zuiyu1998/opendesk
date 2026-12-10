@@ -89,6 +89,7 @@ pub enum ServerMsg {
         capture_ts_ms: u64,
         last_input_seq: u32,
         encode_ms: u16,
+        strips: u16,
     },
     FrameData { frame_id: u32, data: Vec<u8> },
     FrameEnd { frame_id: u32 },
@@ -116,7 +117,7 @@ pub struct ScreenInfo {
 
 #[derive(Serialize, Deserialize)]
 pub enum Codec {
-    Jpeg { quality: u8 },
+    Jpeg { quality: u8, strips: u16 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,10 +157,11 @@ pub enum ErrorCode {
 
 - `frame_id` 从 0 开始单调递增，`u32` 回绕。
 - 一帧 = `FrameBegin` + 若干 `FrameData` + `FrameEnd`，在同一流上顺序发送。
+- **M1 起帧内使用条纹并行编码**：一帧由 `strips`（默认 4）条水平 JPEG 组成，每条覆盖 `height / strips` 行；`FrameBegin.strips` 给出条数，其后按 `y` 升序依次发送各条纹的 `FrameData`/`FrameEnd`，客户端按 `y` 偏移拼合整帧。M1 暂不传输条纹布局，M2 实现时可在 `FrameBegin` 增加每条带的 `(y, height)` 列表。
 - 客户端按 `frame_id` 重组；收到更新的 `FrameBegin` 时丢弃未完成的旧帧。
 - 未在 2 s 内完成的帧视为残缺并丢弃。
 - 主机侧背压：捕获→编码→发送之间使用容量 1–2 的有界通道；通道满时丢弃最旧帧并累加 `dropped_frames`，通过 `Stats` 上报。
-- 客户端侧背压：解码队列容量 2，满时丢弃新帧（保留当前画面），避免延迟越滚越大。
+- 客户端侧背压：解码输出队列容量 1，满时丢弃新帧（保留当前画面），避免延迟越滚越大。
 
 ## 8. 心跳与统计
 

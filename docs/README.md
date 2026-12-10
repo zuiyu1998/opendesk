@@ -5,18 +5,18 @@
 ## 项目概览
 
 - 定位：Rust + Bevy 实现的局域网远程桌面操作工具。
-- 语言 / 工具链：Rust `edition 2024`，当前 `cargo 1.95.0`。
-- 客户端 UI/渲染：Bevy（计划锁定 0.19，见 [architecture.md](architecture.md#4-依赖选型)）。
-- 当前状态：**设计阶段**，代码仍为脚手架（`src/main.rs` 打印 `Hello, world!`），功能未实现。
+- 语言 / 工具链：Rust 1.97.1（`rust-toolchain.toml` 固定），`edition 2024`。
+- 客户端 UI/渲染：Bevy 0.20.1（最小特性集），见 [architecture.md](architecture.md#4-依赖选型)。
+- 当前状态：**M1 已完成**——GDI 捕获 → 条纹并行 JPEG → 解码 → Bevy 纹理回环，含 F3 统计与 F11 全屏；网络与输入注入未实现。
 
 ## 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
-| [mvp.md](mvp.md) | MVP 范围、SLO、用户流程、验收标准、里程碑、风险与开放问题 |
-| [protocol.md](protocol.md) | 线路协议 v1：QUIC 传输、认证与 TOFU、消息定义、输入语义、错误码、安全模型 |
-| [architecture.md](architecture.md) | 组件职责、依赖选型、线程模型、Bevy 集成方式、目标目录结构、配置 |
-| [development.md](development.md) | 环境要求、Bevy 版本约束、构建运行、测试策略、打包与排障 |
+| [mvp.md](mvp.md) | MVP 范围、SLO（含 M1 实测）、用户流程、验收标准、里程碑、风险与开放问题 |
+| [protocol.md](protocol.md) | 线路协议 v1：QUIC 传输、认证与 TOFU、消息定义、条纹帧、输入语义、错误码、安全模型 |
+| [architecture.md](architecture.md) | 组件职责、依赖选型、线程模型、Bevy 集成方式、目录结构与实现状态、配置 |
+| [development.md](development.md) | 环境要求、工具链约束、命令、M1 验收、测试策略、打包与排障 |
 | [contributing.md](contributing.md) | 分支与提交规范、评审清单、文档同步规则 |
 | [changelog.md](changelog.md) | 版本变更记录 |
 
