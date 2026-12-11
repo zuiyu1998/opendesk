@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use opendesk::client::{self, ClientConfig, ClientEvent, ConnectError};
 use opendesk::config::{self, Store};
 use opendesk::host::{self, AuthLimiter, HostConfig};
+use opendesk::protocol::InputEvent;
 use opendesk::protocol::{self, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -35,6 +36,7 @@ fn host_config() -> HostConfig {
         source: opendesk::SourceKind::TestPattern,
         pipeline: opendesk::PipelineConfig::default(),
         require_auth: true,
+        inject: false,
         token: Some(TOKEN.into()),
     }
 }
@@ -80,13 +82,14 @@ fn connect_streams_frames_and_pins_identity() {
     let dir = temp_dir("ok");
     let store = Arc::new(Store::at(&dir).unwrap());
     let (tx, rx) = crossbeam_channel::unbounded();
+    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
     let stop = Arc::new(AtomicBool::new(false));
 
     let client_handle = {
         let config = client_config(addr, TOKEN);
         let stop = Arc::clone(&stop);
         let store = Arc::clone(&store);
-        thread::spawn(move || client::connect_once(&config, &store, &tx, &stop))
+        thread::spawn(move || client::connect_once(&config, &store, &tx, &input_rx, &stop))
     };
 
     // 收到 Connected 后应至少收到 3 帧完整画面
@@ -128,12 +131,14 @@ fn rejects_wrong_token() {
     let dir = temp_dir("badtoken");
     let store = Store::at(&dir).unwrap();
     let (tx, _rx) = crossbeam_channel::unbounded();
+    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
     let stop = Arc::new(AtomicBool::new(false));
 
     let err = client::connect_once(
         &client_config(addr, "ffffffffffffffffffffffffffffffff"),
         &store,
         &tx,
+        &input_rx,
         &stop,
     )
     .unwrap_err();
@@ -159,8 +164,10 @@ fn rejects_changed_identity_unless_reset() {
     store.store_pin(&addr.to_string(), [9u8; 32]).unwrap();
 
     let (tx, _rx) = crossbeam_channel::unbounded();
+    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
     let stop = Arc::new(AtomicBool::new(false));
-    let err = client::connect_once(&client_config(addr, TOKEN), &store, &tx, &stop).unwrap_err();
+    let err = client::connect_once(&client_config(addr, TOKEN), &store, &tx, &input_rx, &stop)
+        .unwrap_err();
     match err {
         ConnectError::Fatal(message) => {
             assert!(message.contains("不一致"), "应提示身份不一致: {message}")
@@ -235,6 +242,65 @@ fn auth_failures_are_rate_limited() {
     // 第四次即使令牌正确也会被限速拒绝
     let message = attempt(TOKEN, limiter);
     assert!(message.contains("60"), "应提示限速窗口，实际: {message}");
+}
+
+#[test]
+fn inputs_are_applied_and_acked() {
+    let (addr, host_handle) = start_host(host_config());
+    let dir = temp_dir("input");
+    let store = Arc::new(Store::at(&dir).unwrap());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let client_handle = {
+        let config = client_config(addr, TOKEN);
+        let stop = Arc::clone(&stop);
+        let store = Arc::clone(&store);
+        thread::spawn(move || client::connect_once(&config, &store, &tx, &input_rx, &stop))
+    };
+
+    assert!(
+        recv_until(&rx, Duration::from_secs(10), |event| matches!(
+            event,
+            ClientEvent::Connected { .. }
+        )),
+        "未收到 Connected 事件"
+    );
+
+    // 持续发送鼠标移动，主机在每帧 FrameBegin 中回带已应用的序号
+    for i in 0..10 {
+        input_tx
+            .send(InputEvent::MouseMove {
+                x: 0.1 * i as f32,
+                y: 0.5,
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    let mut observed = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(ClientEvent::Stats {
+            input_samples,
+            input_p95_ms,
+            ..
+        }) = rx.recv_timeout(Duration::from_millis(500))
+            && input_samples >= 1
+        {
+            observed = Some((input_samples, input_p95_ms));
+            break;
+        }
+    }
+    let (samples, p95) = observed.expect("未收到输入延迟样本（主机未回带 last_input_seq）");
+    assert!(p95 < 150.0, "输入延迟 p95 {p95} ms 超过 150 ms");
+    assert!(samples >= 1);
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let result = client_handle.join().unwrap();
+    assert!(result.is_ok(), "客户端异常退出: {result:?}");
+    let _ = host_handle.join();
 }
 
 #[test]

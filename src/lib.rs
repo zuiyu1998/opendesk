@@ -10,6 +10,7 @@ pub mod config;
 pub mod decode;
 pub mod encode;
 pub mod host;
+pub mod inject;
 pub mod pipeline;
 pub mod protocol;
 

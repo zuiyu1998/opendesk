@@ -35,6 +35,8 @@ pub struct HostConfig {
     pub pipeline: PipelineConfig,
     /// 是否要求客户端提供配对令牌
     pub require_auth: bool,
+    /// 是否真正注入输入（集成测试关闭，避免影响真实桌面）
+    pub inject: bool,
     /// 为 `None` 时使用（或生成）默认令牌文件
     pub token: Option<String>,
 }
@@ -47,6 +49,7 @@ impl Default for HostConfig {
             source: SourceKind::Display(0),
             pipeline: PipelineConfig::default(),
             require_auth: true,
+            inject: true,
             token: None,
         }
     }
@@ -215,18 +218,22 @@ pub fn serve_connection(
         .context("设置读超时失败")?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let last_input_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let writer = Arc::new(std::sync::Mutex::new(
         stream.try_clone().context("克隆 TCP 连接失败")?,
     ));
+    let inject_enabled = config.inject;
 
-    // ---- 读线程：Ping/Pong、Bye ----
+    // ---- 读线程：Ping/Pong、输入注入、Bye ----
     {
         let writer = Arc::clone(&writer);
         let stop = Arc::clone(&stop);
+        let last_input_seq = Arc::clone(&last_input_seq);
         thread::Builder::new()
             .name("opendesk-host-read".into())
             .spawn(move || {
                 let mut reader = stream;
+                let mut sink = crate::inject::open(inject_enabled);
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -238,6 +245,10 @@ pub fn serve_connection(
                                 if let Ok(mut writer) = writer.lock() {
                                     let _ = write_message(&mut *writer, &pong);
                                 }
+                            }
+                            Ok(ClientMsg::Input { seq, event }) => {
+                                sink.apply(&event);
+                                last_input_seq.store(seq, Ordering::Relaxed);
                             }
                             Ok(ClientMsg::Bye { reason }) => {
                                 println!("[host] 客户端主动断开: {reason}");
@@ -269,6 +280,8 @@ pub fn serve_connection(
                         }
                     }
                 }
+                // 会话结束：释放所有按下的键与鼠标键，避免主机按键卡住
+                sink.release_all();
             })
             .context("创建读线程失败")?;
     }
@@ -311,7 +324,12 @@ pub fn serve_connection(
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
-        match write_frame(&mut writer_guard, &encoded, session_start) {
+        match write_frame(
+            &mut writer_guard,
+            &encoded,
+            session_start,
+            last_input_seq.load(Ordering::Relaxed),
+        ) {
             Ok(()) => {
                 sent_frames += 1;
                 stats_frames += 1;
@@ -355,7 +373,12 @@ fn send_error(stream: &mut TcpStream, code: ErrorCode, message: &str) -> Result<
     write_message(stream, &encode_server(&msg))
 }
 
-fn write_frame(writer: &mut TcpStream, frame: &EncodedFrame, session_start: Instant) -> Result<()> {
+fn write_frame(
+    writer: &mut TcpStream,
+    frame: &EncodedFrame,
+    session_start: Instant,
+    last_input_seq: u32,
+) -> Result<()> {
     let begin = ServerMsg::FrameBegin {
         frame_id: frame.id,
         width: frame.width,
@@ -363,6 +386,7 @@ fn write_frame(writer: &mut TcpStream, frame: &EncodedFrame, session_start: Inst
         strips: frame.strips.len() as u16,
         capture_ts_ms: session_start.elapsed().as_millis() as u64,
         encode_ms: frame.encode_ms as u16,
+        last_input_seq,
     };
     write_message(writer, &encode_server(&begin))?;
     for (index, strip) in frame.strips.iter().enumerate() {

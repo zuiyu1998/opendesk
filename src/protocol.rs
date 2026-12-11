@@ -14,8 +14,8 @@ use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
 
-/// 协议版本：传输与编码方式变更时递增。
-pub const PROTOCOL_VERSION: u16 = 2;
+/// 协议版本：传输与编码方式变更时递增。v3 增加输入事件与延迟回执。
+pub const PROTOCOL_VERSION: u16 = 3;
 /// 默认 TCP 端口（与文档中的 QUIC 端口保持一致，便于后续切换）。
 pub const DEFAULT_PORT: u16 = 47820;
 /// 单条消息长度上限。
@@ -26,6 +26,7 @@ pub const MAX_STRIP: usize = 512 * 1024;
 const CLIENT_HELLO: u8 = 1;
 const CLIENT_PING: u8 = 2;
 const CLIENT_BYE: u8 = 3;
+const CLIENT_INPUT: u8 = 4;
 
 const SERVER_WELCOME: u8 = 1;
 const SERVER_FRAME_BEGIN: u8 = 2;
@@ -61,10 +62,174 @@ impl ErrorCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseButton {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 3,
+            Self::Back => 4,
+            Self::Forward => 5,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            3 => Some(Self::Middle),
+            4 => Some(Self::Back),
+            5 => Some(Self::Forward),
+            _ => None,
+        }
+    }
+}
+
+/// 跨平台按键枚举（物理键位）。数值写入协议，新增只能追加。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Key {
+    A = 1,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Escape,
+    Tab,
+    Backspace,
+    Enter,
+    Space,
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    MetaLeft,
+    MetaRight,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    CapsLock,
+    Minus,
+    Equal,
+    BracketLeft,
+    BracketRight,
+    Backslash,
+    Semicolon,
+    Quote,
+    Comma,
+    Period,
+    Slash,
+    Backquote,
+    PrintScreen,
+    ScrollLock,
+    Pause,
+}
+
+impl Key {
+    pub fn to_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub fn from_u16(value: u16) -> Option<Self> {
+        if (1..=Self::Pause as u16).contains(&value) {
+            // SAFETY: 取值范围已校验，且枚举为 #[repr(u16)] 的连续值。
+            Some(unsafe { std::mem::transmute::<u16, Self>(value) })
+        } else {
+            None
+        }
+    }
+}
+
+/// 客户端输入事件；坐标归一化到 `[0, 1]`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    },
+    Wheel {
+        dx: f32,
+        dy: f32,
+    },
+    Key {
+        key: Key,
+        pressed: bool,
+    },
+    ReleaseAll,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClientMsg {
     Hello { version: u16, token: String },
     Ping { seq: u32 },
+    Input { seq: u32, event: InputEvent },
     Bye { reason: String },
 }
 
@@ -85,6 +250,8 @@ pub enum ServerMsg {
         strips: u16,
         capture_ts_ms: u64,
         encode_ms: u16,
+        /// 生成该帧前主机已应用的最新输入序号（用于客户端测量输入延迟）
+        last_input_seq: u32,
     },
     Strip {
         frame_id: u32,
@@ -143,6 +310,14 @@ impl Writer {
         self
     }
 
+    pub fn f32(&mut self, value: f32) -> &mut Self {
+        self.u32(value.to_bits())
+    }
+
+    pub fn bool(&mut self, value: bool) -> &mut Self {
+        self.u8(u8::from(value))
+    }
+
     pub fn bytes(&mut self, value: &[u8]) -> &mut Self {
         self.u32(value.len() as u32);
         self.buf.extend_from_slice(value);
@@ -192,6 +367,18 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(arr))
     }
 
+    pub fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    pub fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => bail!("非法布尔值 {other}"),
+        }
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).context("协议长度溢出")?;
         if end > self.data.len() {
@@ -235,12 +422,69 @@ pub fn encode_client(msg: &ClientMsg) -> Vec<u8> {
             w.u32(*seq);
             w.into_bytes()
         }
+        ClientMsg::Input { seq, event } => {
+            let mut w = Writer::new(CLIENT_INPUT);
+            w.u32(*seq);
+            encode_input_event(&mut w, event);
+            w.into_bytes()
+        }
         ClientMsg::Bye { reason } => {
             let mut w = Writer::new(CLIENT_BYE);
             w.string(reason);
             w.into_bytes()
         }
     }
+}
+
+fn encode_input_event(w: &mut Writer, event: &InputEvent) {
+    match event {
+        InputEvent::MouseMove { x, y } => {
+            w.u8(1).f32(*x).f32(*y);
+        }
+        InputEvent::MouseButton {
+            button,
+            pressed,
+            x,
+            y,
+        } => {
+            w.u8(2).u8(button.to_u8()).bool(*pressed).f32(*x).f32(*y);
+        }
+        InputEvent::Wheel { dx, dy } => {
+            w.u8(3).f32(*dx).f32(*dy);
+        }
+        InputEvent::Key { key, pressed } => {
+            w.u8(4).u16(key.to_u16()).bool(*pressed);
+        }
+        InputEvent::ReleaseAll => {
+            w.u8(5);
+        }
+    }
+}
+
+fn decode_input_event(r: &mut Reader<'_>) -> Result<InputEvent> {
+    let event = match r.u8()? {
+        1 => InputEvent::MouseMove {
+            x: r.f32()?,
+            y: r.f32()?,
+        },
+        2 => InputEvent::MouseButton {
+            button: MouseButton::from_u8(r.u8()?).context("未知鼠标按键")?,
+            pressed: r.bool()?,
+            x: r.f32()?,
+            y: r.f32()?,
+        },
+        3 => InputEvent::Wheel {
+            dx: r.f32()?,
+            dy: r.f32()?,
+        },
+        4 => InputEvent::Key {
+            key: Key::from_u16(r.u16()?).context("未知按键")?,
+            pressed: r.bool()?,
+        },
+        5 => InputEvent::ReleaseAll,
+        other => bail!("未知输入事件类型 {other}"),
+    };
+    Ok(event)
 }
 
 pub fn decode_client(data: &[u8]) -> Result<ClientMsg> {
@@ -251,6 +495,10 @@ pub fn decode_client(data: &[u8]) -> Result<ClientMsg> {
             token: r.string(4096)?,
         },
         CLIENT_PING => ClientMsg::Ping { seq: r.u32()? },
+        CLIENT_INPUT => ClientMsg::Input {
+            seq: r.u32()?,
+            event: decode_input_event(&mut r)?,
+        },
         CLIENT_BYE => ClientMsg::Bye {
             reason: r.string(4096)?,
         },
@@ -286,6 +534,7 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
             strips,
             capture_ts_ms,
             encode_ms,
+            last_input_seq,
         } => {
             let mut w = Writer::new(SERVER_FRAME_BEGIN);
             w.u32(*frame_id)
@@ -293,7 +542,8 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
                 .u32(*height)
                 .u16(*strips)
                 .u64(*capture_ts_ms)
-                .u16(*encode_ms);
+                .u16(*encode_ms)
+                .u32(*last_input_seq);
             w.into_bytes()
         }
         ServerMsg::Strip {
@@ -364,6 +614,7 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMsg> {
             strips: r.u16()?,
             capture_ts_ms: r.u64()?,
             encode_ms: r.u16()?,
+            last_input_seq: r.u32()?,
         },
         SERVER_STRIP => ServerMsg::Strip {
             frame_id: r.u32()?,
@@ -428,6 +679,17 @@ mod tests {
                 token: "deadbeef".into(),
             },
             ClientMsg::Ping { seq: 7 },
+            ClientMsg::Input {
+                seq: 9,
+                event: InputEvent::MouseMove { x: 0.25, y: 0.75 },
+            },
+            ClientMsg::Input {
+                seq: 10,
+                event: InputEvent::Key {
+                    key: Key::ControlLeft,
+                    pressed: true,
+                },
+            },
             ClientMsg::Bye {
                 reason: "user quit".into(),
             },
@@ -456,6 +718,7 @@ mod tests {
                 strips: 4,
                 capture_ts_ms: 1234,
                 encode_ms: 12,
+                last_input_seq: 8,
             },
             ServerMsg::Strip {
                 frame_id: 3,
@@ -495,6 +758,45 @@ mod tests {
             .u32(0)
             .u32((MAX_STRIP + 1) as u32);
         assert!(decode_server(&writer.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn input_event_roundtrip_all_variants() {
+        let events = [
+            InputEvent::MouseMove { x: 0.1, y: 0.9 },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                pressed: true,
+                x: 0.5,
+                y: 0.5,
+            },
+            InputEvent::Wheel { dx: -1.0, dy: 3.0 },
+            InputEvent::Key {
+                key: Key::F12,
+                pressed: false,
+            },
+            InputEvent::ReleaseAll,
+        ];
+        for (seq, event) in events.into_iter().enumerate() {
+            let msg = ClientMsg::Input {
+                seq: seq as u32,
+                event,
+            };
+            let bytes = encode_client(&msg);
+            assert_eq!(decode_client(&bytes).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn key_values_are_stable() {
+        assert_eq!(Key::A.to_u16(), 1);
+        assert_eq!(Key::Z.to_u16(), 26);
+        assert_eq!(Key::Digit0.to_u16(), 27);
+        assert_eq!(Key::F12.to_u16(), 48);
+        assert_eq!(Key::Pause.to_u16(), 86);
+        assert_eq!(Key::from_u16(86), Some(Key::Pause));
+        assert_eq!(Key::from_u16(0), None);
+        assert_eq!(Key::from_u16(999), None);
     }
 
     #[test]
