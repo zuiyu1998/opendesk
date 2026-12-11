@@ -1,27 +1,51 @@
 //! opendesk 命令行入口。
 //!
-//! M1 用法：
+//! 用法：
 //! ```text
-//! opendesk [--test-pattern] [--display N] [--fps N] [--max-width N] [--quality N]
-//!          [--headless SECONDS]
+//! opendesk host [--bind 0.0.0.0] [--port 47820] [--test-pattern] [--display N]
+//!               [--fps N] [--max-width N] [--quality N] [--strips N]
+//!               [--token HEX] [--no-auth]
+//! opendesk connect <HOST:PORT> [--token HEX] [--reset-pin]
+//! opendesk [--test-pattern] ... [--headless SECS]     # M1 本机回环
 //! ```
 
-use anyhow::{Result, bail};
-use opendesk::{PipelineConfig, SourceKind, app, capture, pipeline};
-
-struct Args {
-    kind: SourceKind,
-    config: PipelineConfig,
-    headless: Option<f32>,
-}
+use anyhow::{Context, Result, bail};
+use opendesk::{ClientConfig, PipelineConfig, SourceKind, app, capture, host, pipeline};
 
 fn main() -> Result<()> {
     capture::init_process_dpi_awareness();
-    let args = parse_args()?;
+
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("host") => run_host(args),
+        Some("connect") => run_connect(args),
+        Some("-h" | "--help") => {
+            print_help();
+            Ok(())
+        }
+        Some(flag) if flag.starts_with("--") => {
+            let config = parse_local(flag.to_string(), args)?;
+            run_local(config)
+        }
+        Some(other) => bail!("未知子命令 {other}；使用 --help 查看用法"),
+        None => {
+            let config = parse_local(String::new(), args)?;
+            run_local(config)
+        }
+    }
+}
+
+struct LocalArgs {
+    kind: SourceKind,
+    pipeline: PipelineConfig,
+    headless: Option<f32>,
+}
+
+fn run_local(args: LocalArgs) -> Result<()> {
     if let Some(seconds) = args.headless {
         let ok = pipeline::run_headless(
-            capture::open(args.kind, args.config.max_width)?,
-            args.config,
+            capture::open(args.kind, args.pipeline.max_width)?,
+            args.pipeline,
             seconds,
         )?;
         if !ok {
@@ -33,25 +57,103 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    app::run(args.kind, args.config)
+    app::run_local(args.kind, args.pipeline)
 }
 
-fn parse_args() -> Result<Args> {
+fn run_host(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut config = host::HostConfig::default();
+    let mut token = None;
+    let mut no_auth = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bind" => config.bind = next_value(&mut args, "--bind")?,
+            "--port" => config.port = parse_value(&mut args, "--port")?,
+            "--display" => {
+                config.source = SourceKind::Display(parse_value(&mut args, "--display")?)
+            }
+            "--test-pattern" => config.source = SourceKind::TestPattern,
+            "--fps" => config.pipeline.fps = parse_value(&mut args, "--fps")?,
+            "--max-width" => config.pipeline.max_width = parse_value(&mut args, "--max-width")?,
+            "--quality" => config.pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
+            "--strips" => config.pipeline.strips = parse_value(&mut args, "--strips")?,
+            "--token" => token = Some(next_value(&mut args, "--token")?),
+            "--no-auth" => no_auth = true,
+            "-h" | "--help" => {
+                print_host_help();
+                return Ok(());
+            }
+            other => bail!("host 未知参数 {other}；使用 `opendesk host --help` 查看用法"),
+        }
+    }
+
+    validate_pipeline(&config.pipeline)?;
+    if no_auth {
+        if !is_loopback(&config.bind) {
+            bail!(
+                "--no-auth 只允许绑定回环地址（当前 --bind {}）",
+                config.bind
+            );
+        }
+        config.require_auth = false;
+    } else {
+        config.require_auth = true;
+        config.token = token;
+    }
+    host::run(config)
+}
+
+fn run_connect(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut addr = None;
+    let mut token = String::new();
+    let mut reset_pin = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--token" => token = next_value(&mut args, "--token")?,
+            "--reset-pin" => reset_pin = true,
+            "-h" | "--help" => {
+                print_connect_help();
+                return Ok(());
+            }
+            other if !other.starts_with('-') && addr.is_none() => {
+                addr = Some(other.to_string());
+            }
+            other => bail!("connect 未知参数 {other}；使用 `opendesk connect --help` 查看用法"),
+        }
+    }
+
+    let addr = addr.context("缺少主机地址，例如 `opendesk connect 192.168.1.20:47820`")?;
+    app::run_client(ClientConfig {
+        addr,
+        token,
+        reset_pin,
+    })
+}
+
+fn parse_local(first: String, mut args: impl Iterator<Item = String>) -> Result<LocalArgs> {
     let mut kind = SourceKind::Display(0);
     let mut config = PipelineConfig::default();
     let mut headless = None;
 
-    let mut iter = std::env::args().skip(1);
-    while let Some(arg) = iter.next() {
+    let mut pending = if first.is_empty() { None } else { Some(first) };
+    loop {
+        let arg = match pending.take() {
+            Some(arg) => arg,
+            None => match args.next() {
+                Some(arg) => arg,
+                None => break,
+            },
+        };
         match arg.as_str() {
             "--test-pattern" => kind = SourceKind::TestPattern,
-            "--display" => kind = SourceKind::Display(parse_value(&mut iter, "--display")?),
-            "--fps" => config.fps = parse_value(&mut iter, "--fps")?,
-            "--max-width" => config.max_width = parse_value(&mut iter, "--max-width")?,
-            "--quality" => config.jpeg_quality = parse_value(&mut iter, "--quality")?,
-            "--strips" => config.strips = parse_value(&mut iter, "--strips")?,
-            "--headless" => headless = Some(parse_value(&mut iter, "--headless")?),
-            "--help" | "-h" => {
+            "--display" => kind = SourceKind::Display(parse_value(&mut args, "--display")?),
+            "--fps" => config.fps = parse_value(&mut args, "--fps")?,
+            "--max-width" => config.max_width = parse_value(&mut args, "--max-width")?,
+            "--quality" => config.jpeg_quality = parse_value(&mut args, "--quality")?,
+            "--strips" => config.strips = parse_value(&mut args, "--strips")?,
+            "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
+            "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
             }
@@ -59,6 +161,15 @@ fn parse_args() -> Result<Args> {
         }
     }
 
+    validate_pipeline(&config)?;
+    Ok(LocalArgs {
+        kind,
+        pipeline: config,
+        headless,
+    })
+}
+
+fn validate_pipeline(config: &PipelineConfig) -> Result<()> {
     if config.fps <= 0.0 {
         bail!("--fps 必须大于 0");
     }
@@ -68,11 +179,11 @@ fn parse_args() -> Result<Args> {
     if config.strips == 0 || config.strips > 16 {
         bail!("--strips 取值范围 1–16");
     }
-    Ok(Args {
-        kind,
-        config,
-        headless,
-    })
+    Ok(())
+}
+
+fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    iter.next().with_context(|| format!("{flag} 缺少取值"))
 }
 
 fn parse_value<T: std::str::FromStr>(
@@ -82,30 +193,69 @@ fn parse_value<T: std::str::FromStr>(
 where
     T::Err: std::fmt::Display,
 {
-    let raw = iter
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("{flag} 缺少取值"))?;
+    let raw = next_value(iter, flag)?;
     raw.parse::<T>()
         .map_err(|err| anyhow::anyhow!("{flag} 取值 {raw} 无法解析: {err}"))
 }
 
+fn is_loopback(bind: &str) -> bool {
+    matches!(bind, "127.0.0.1" | "::1" | "localhost")
+}
+
 fn print_help() {
     println!(
-        "opendesk M1 本机画面回环\n\
+        "opendesk — Rust + Bevy 远程桌面（M1 本机回环 / M2 远程客户端）\n\
          \n\
-         用法: opendesk [选项]\n\
+         用法:\n\
+           opendesk host [选项]              启动主机（被控端）\n\
+           opendesk connect <HOST:PORT>      连接主机并打开预览窗口\n\
+           opendesk [选项]                   本机画面回环（M1）\n\
+         \n\
+         M1 / 本机回环选项:\n\
+           --test-pattern   使用合成画面\n\
+           --display N      显示器序号（仅支持 0）\n\
+           --fps N          目标帧率，默认 20\n\
+           --max-width N    输出最大宽度，默认 1920\n\
+           --quality N      JPEG 质量 1-100，默认 70\n\
+           --strips N       条纹并行数 1-16，默认 4\n\
+           --headless SECS  无窗口运行并输出统计，低于 18 fps 时退出码 2\n\
+         \n\
+         窗口快捷键: F3 统计叠加 / F11 全屏 / F12 断开（M2）/ R 重连（M2）\n\
+         \n\
+         子命令帮助: opendesk host --help / opendesk connect --help"
+    );
+}
+
+fn print_host_help() {
+    println!(
+        "opendesk host — 启动主机（被控端），等待客户端连接\n\
+         \n\
+         用法: opendesk host [选项]\n\
          \n\
          选项:\n\
-           默认            抓取主显示器并打开预览窗口\n\
-           --test-pattern  使用合成画面（无需屏幕，CI/远程环境可用）\n\
-           --display N     显示器序号（M1 仅支持 0）\n\
-           --fps N         目标帧率，默认 20\n\
-           --max-width N   输出最大宽度，默认 1920\n\
-           --quality N     JPEG 质量 1-100，默认 70\n\
-           --strips N      横向条纹并行编码数，默认 4\n\
-           --headless SECS 无窗口运行指定秒数并输出统计，帧率低于 18 fps 时退出码 2\n\
-           -h, --help      显示本帮助\n\
+           --bind ADDR      监听地址，默认 0.0.0.0\n\
+           --port PORT      监听端口，默认 47820\n\
+           --test-pattern   使用合成画面（无屏幕环境）\n\
+           --display N      显示器序号，默认 0\n\
+           --fps N          目标帧率，默认 20\n\
+           --max-width N    输出最大宽度，默认 1920\n\
+           --quality N      JPEG 质量 1-100，默认 70\n\
+           --strips N       条纹并行数 1-16，默认 4\n\
+           --token HEX      使用指定配对令牌（默认读取/生成 %APPDATA%\\opendesk\\token）\n\
+           --no-auth        关闭认证（仅允许 --bind 回环地址）"
+    );
+}
+
+fn print_connect_help() {
+    println!(
+        "opendesk connect — 连接主机并显示远程画面\n\
          \n\
-         窗口快捷键: F3 统计叠加 / F11 全屏"
+         用法: opendesk connect <HOST:PORT> [选项]\n\
+         \n\
+         选项:\n\
+           --token HEX      配对令牌（主机启动时打印）\n\
+           --reset-pin      主机身份变化时重新固定（TOFU）\n\
+         \n\
+         快捷键: F3 统计叠加 / F11 全屏 / F12 断开 / R 重连"
     );
 }

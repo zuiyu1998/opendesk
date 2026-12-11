@@ -1,12 +1,21 @@
-//! opendesk 库入口：M1 本机画面回环（采集 → JPEG → 解码 → 纹理）。
+//! opendesk 库入口。
+//!
+//! - M1：本机画面回环（采集 → 编码 → 解码 → Bevy 纹理）
+//! - M2：TCP 会话层（认证、TOFU、帧传输、自动重连）
 
 pub mod app;
 pub mod capture;
+pub mod client;
+pub mod config;
 pub mod decode;
 pub mod encode;
+pub mod host;
 pub mod pipeline;
+pub mod protocol;
 
 pub use capture::SourceKind;
+pub use client::ClientConfig;
+pub use host::HostConfig;
 pub use pipeline::PipelineConfig;
 
 /// M1 校验目标：有持续变化时平均帧率不低于 18 fps（见 docs/mvp.md AC-2）。
