@@ -50,6 +50,8 @@
 - [ ] 数据路径上的通道是否都有界？丢帧策略是否符合 `architecture.md` 第 5.3 节？
 - [ ] 主线程（Bevy）是否仍只做轻量工作（无解码、无网络阻塞）？
 - [ ] 采集/编码/管线改动是否跑过 `--headless`，并记录 fps、各阶段耗时与丢帧数（M1 门槛 ≥ 18 fps）？
+- [ ] 协议/认证/重连改动是否跑过 `cargo test --offline`（含 `tests/m2_session.rs`）？
+- [ ] 是否避免把配对令牌、主机身份或 pins 写进日志/错误信息？
 - [ ] Bevy UI 文本是否保持 ASCII（默认字体无 CJK，中文会显示为方块）？
 - [ ] 新增依赖是否能在 `cargo build --offline` 下解析（本机 crates.io 访问受限）？
 - [ ] 错误路径是否可恢复：客户端不 panic、主机不断服？

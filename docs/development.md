@@ -4,73 +4,83 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| 操作系统 | Windows 10 1809+ / Windows 11；Linux X11 仅支持无头管线的部分测试，GUI 未验证 |
+| 操作系统 | Windows 10 1809+ / Windows 11；主机与客户端均需 Windows（GDI 捕获与 Bevy 渲染） |
 | Rust | 1.97.1（仓库 `rust-toolchain.toml` 固定；Bevy 0.20.1 的 MSRV 为 1.97.1） |
 | 构建工具 | MSVC 工具链（Visual Studio Build Tools「使用 C++ 的桌面开发」），含 Windows SDK |
-| GPU | 预览窗口需要支持 Vulkan/DX12 的驱动（已验证 RTX 4060 / Vulkan）；无头模式不需要 GPU |
+| GPU | 客户端预览窗口需要 Vulkan/DX12 驱动；主机与 `--headless` 不需要 |
+| 端口 | 默认 TCP 47820（`--port` 可改）；跨机联调需放行防火墙 |
 
 > 不要使用 `stable-x86_64-pc-windows-gnu`：`windows-sys`、`wgpu` 相关依赖需要 MSVC 链接器。
 
 ## 2. 工具链与 Bevy 版本
 
-- 仓库内 `rust-toolchain.toml` 固定 `1.97.1`，直接 `cargo build` 即使用该版本；若本机没有，`rustup toolchain install 1.97.1` 安装。
-- Bevy **0.20.1** 的 MSRV 是 **1.97.1**；更老的 1.95 stable 无法编译，因此不要用 `cargo +stable` 覆盖。
-- 升级 Bevy 时同步修改 `Cargo.toml`、`rust-toolchain.toml`（若 MSRV 变化）以及 [architecture.md](architecture.md) 的依赖表。
+- `rust-toolchain.toml` 固定 `1.97.1`；本机没有时执行 `rustup toolchain install 1.97.1`。
+- Bevy **0.20.1** 的 MSRV 是 **1.97.1**，不要用 1.95 stable 覆盖。
+- 升级 Bevy 时同步修改 `Cargo.toml`、`rust-toolchain.toml` 与 [architecture.md](architecture.md#4-依赖选型)。
 
 ## 3. 依赖
 
-实际依赖（见 `Cargo.toml`）：
-
 | crate | 用途 |
 | --- | --- |
-| `bevy` 0.20.1 | 窗口、渲染、输入、UI（`--no-default-features` + `2d,ui,std,multi_threaded,bevy_winit,bevy_render,default_font`） |
+| `bevy` 0.20.1 | 窗口、渲染、输入、UI（`--no-default-features` + 2d/ui/窗口特性） |
 | `image` 0.25 | JPEG 编解码与缩放（仅 `jpeg` 特性） |
-| `crossbeam-channel` 0.5 | 采集/编码/解码线程之间的有界通道 |
+| `crossbeam-channel` 0.5 | 线程间有界通道 |
 | `anyhow` 1 | 错误上下文 |
-| `windows-sys` 0.61 | GDI 抓屏、`StretchBlt`、DPI 感知（仅 Windows 目标） |
+| `windows-sys` 0.61 | GDI 抓屏、`StretchBlt`、DPI 感知、`BCryptGenRandom`（仅 Windows） |
 
-M2/M3 计划引入 `tokio`、`quinn`、`rustls`、`rcgen`、`serde`/`postcard`、`enigo`、`clap` 等，见 [architecture.md](architecture.md#4-依赖选型)。
+M2 的传输层使用标准库 `std::net::TcpStream`，**未引入** `tokio`/`quinn`/`rustls`（当前环境
+crates.io 不可达、本地缓存缺失）；协议编码手写在 `src/protocol.rs`。详见 [protocol.md](protocol.md)。
 
-**离线构建**：本机网络访问 crates.io 受限时，依赖来自本地 cargo 缓存，使用 `cargo build --offline` / `cargo test --offline`。新增依赖前先确认缓存中已有对应 crate（`%USERPROFILE%\.cargo\registry`）。
+**离线构建**：使用 `cargo build --offline` / `cargo test --offline`；新增依赖前先确认本地缓存
+（`%USERPROFILE%\.cargo\registry`）中已有对应 crate。
 
 ## 4. 常用命令
 
 ```bash
 cargo build --release                 # 发布构建（性能验证请用 release）
-cargo test --offline                  # 单元测试
-cargo fmt --check                     # 格式检查
+cargo test --offline                  # 单元 + 集成测试
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-M1 运行方式：
+运行方式：
 
 ```bash
-# 抓取主显示器并打开 Bevy 预览窗口
+# M1：本机画面回环（抓主显示器）
 cargo run --release --
 
-# 合成画面（无屏幕 / 远程环境）
+# M1：合成画面 / 无窗口验收
 cargo run --release -- --test-pattern
-
-# 无窗口跑 N 秒并输出统计，帧率 < 18 fps 时退出码 2
-cargo run --release -- --headless 10
 cargo run --release -- --test-pattern --headless 10
+
+# M2：主机（被控端）
+cargo run --release -- host --bind 0.0.0.0 --port 47820
+cargo run --release -- host --test-pattern --no-auth --bind 127.0.0.1
+
+# M2：客户端（控制端）
+cargo run --release -- connect 192.168.1.20:47820 --token <TOKEN>
 ```
 
-| 参数 | 说明 | 默认 |
+| 参数（host） | 说明 | 默认 |
 | --- | --- | --- |
-| `--test-pattern` | 使用合成画面而非屏幕 | 关闭 |
-| `--display N` | 显示器序号（M1 仅 0） | 0 |
-| `--fps N` | 目标帧率 | 20 |
-| `--max-width N` | 输出最大宽度（GDI 抓屏时直接缩放） | 1920 |
-| `--quality N` | JPEG 质量 1–100 | 70 |
-| `--strips N` | 横向条纹并行编码数 1–16 | 4 |
-| `--headless SECS` | 无窗口运行指定秒数并输出统计 | 关闭 |
+| `--bind` / `--port` | 监听地址与端口 | `0.0.0.0` / 47820 |
+| `--test-pattern` | 使用合成画面 | 关闭 |
+| `--display N` | 显示器序号（仅 0） | 0 |
+| `--fps` / `--max-width` / `--quality` / `--strips` | 帧率/宽度/JPEG 质量/条纹数 | 20 / 1920 / 70 / 4 |
+| `--token HEX` | 指定令牌（默认读取或生成 `%APPDATA%\opendesk\token`） | 自动 |
+| `--no-auth` | 关闭认证（仅限回环地址） | 关闭 |
 
-窗口快捷键：`F3` 显示/隐藏统计叠加层，`F11` 切换无边框全屏。
+| 参数（connect） | 说明 |
+| --- | --- |
+| `--token HEX` | 配对令牌（主机启动时打印） |
+| `--reset-pin` | 主机身份变化后重新固定（TOFU） |
+
+快捷键：`F3` 统计叠加、`F11` 全屏、`F12` 断开、`R` 重连。
+
+数据目录：`%APPDATA%\opendesk`（`token`、`server_id`、`pins`）；可用 `OPENDESK_HOME` 覆盖，
+便携运行或沙箱环境建议指到项目内目录。
 
 ## 5. M1 验收
-
-在有桌面会话的 Windows 机器上：
 
 ```bash
 cargo run --release -- --headless 10
@@ -82,13 +92,39 @@ cargo run --release -- --headless 10
 帧数 119 / 6.0s => 19.8 fps；尺寸 Some((1920, 1200))；平均采集 47.7 ms、编码 12.0 ms、解码 9.7 ms、捕获→解码 22.0 ms；平均 JPEG 213 KB；丢弃 0
 ```
 
-- 判定：平均 ≥ 18 fps（`mvp.md` AC-2）、丢帧为 0、捕获→解码延迟 ≤ 50 ms。
-- GUI 验收：`--test-pattern` 打开窗口，F3 叠加层显示 `20.0 fps | capture 3.0 ms | encode 5.0 ms | decode 2.8 ms`，F11 全屏切换正常。
-- 编码细分耗时：设置 `OPENDESK_TRACE=1` 后运行，会打印前 8 帧的 `resize/convert/jpeg/slowest_strip` 耗时。
+- 判定：平均 ≥ 18 fps、丢帧 0、捕获→解码 ≤ 50 ms。
+- GUI：`--test-pattern` 打开窗口，F3 显示 `20.0 fps | capture 3.0 ms | encode 5.0 ms | decode 2.8 ms`。
+- 编码细分：`OPENDESK_TRACE=1` 打印前 8 帧的 `resize/convert/jpeg/slowest_strip` 耗时。
 
-**注意**：调试构建（`cargo run --`）会因优化等级不同而偏慢，性能结论以 `--release` 为准。
+## 6. M2 验收（回环）
 
-## 6. 构建配置
+两个终端：
+
+```bash
+# 终端 A（主机）
+cargo run --release -- host --bind 127.0.0.1 --port 47820 --test-pattern \
+  --token 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+# 终端 B（客户端）
+cargo run --release -- connect 127.0.0.1:47820 \
+  --token 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+预期：客户端窗口显示合成画面，F3 叠加层显示 `opendesk M2 remote | 20.0 fps | 1280x720 | 7.5 Mbps | rtt < 1 ms | connected`。
+
+| 检查项 | 步骤 | 预期 |
+| --- | --- | --- |
+| AC-7 令牌错误 | 客户端 `--token` 改成错误值 | 窗口显示 `disconnected: ... 配对令牌错误`，主机日志记录认证失败 |
+| AC-7 限速 | 连续 3 次错误令牌后再用正确令牌 | 主机拒绝并提示 60 秒后再试 |
+| AC-8 身份变化 | 删除/替换 `server_id` 后重连 | 客户端拒绝，提示身份不一致；`--reset-pin` 后恢复 |
+| AC-9 自动重连 | 主机离线时启动客户端，3 s 后恢复主机 | 客户端在 5 次重试内自动连上并继续出画面 |
+| 手动重连 | F12 断开后按 R | 重新连接 |
+| 统计 | 观察 F3 | fps、带宽、RTT、解码耗时持续更新 |
+
+跨机联调：Windows 防火墙首次弹窗需允许 TCP 47820；确认两端同网段。注意 M2 为明文 TCP，
+只在可信局域网测试。
+
+## 7. 构建配置
 
 `Cargo.toml` 已包含：
 
@@ -100,48 +136,44 @@ opt-level = 1
 opt-level = 3
 ```
 
-Bevy 在 `opt-level=0` 下明显卡顿，依赖统一用 `opt-level=3` 可显著改善运行时表现。开发期如仍觉慢，可临时启用 Bevy 的 `dynamic_linking` 特性（仅本地迭代，不要进入发布构建）。
+Bevy 在 `opt-level=0` 下明显卡顿；性能结论以 `--release` 为准。开发期可临时启用 Bevy 的
+`dynamic_linking` 特性（不要进入发布构建）。
 
-## 7. 测试策略
+## 8. 测试策略
 
 | 层次 | 内容 | 命令 |
 | --- | --- | --- |
-| 单元测试 | 合成画面尺寸/帧号、编码缩放与质量、条纹编解码往返与拼合 | `cargo test --offline` |
+| 单元测试（12 个） | 协议编解码/分帧、令牌与身份存储、常量时间比较、条纹编解码往返 | `cargo test --offline` |
+| 集成测试（6 个） | 真实 TCP 回环串流、令牌错误、身份变化、版本不匹配、认证限速、pins 存储 | `cargo test --offline` |
 | 无头验收 | `--headless` 管线 fps/耗时/丢帧 | 见第 5 节 |
-| GUI 手动矩阵 | 预览窗口、F3/F11、真实屏幕回环 | 人工 |
+| GUI/重连 | 手动矩阵 | 见第 6 节 |
 
-M1 手动矩阵：
+M2 手动矩阵：令牌错误、身份变化、主机离线/恢复、F12/R、跨机防火墙、长时间串流（30 min）。
 
-| 场景 | 组合 |
-| --- | --- |
-| 帧源 | `--test-pattern`、真实屏幕 |
-| 分辨率 | 当前 1920×1200（笔记本 2400×1500 缩放输出）；如有外接屏追加 1920×1080、3840×2160 |
-| 参数 | 默认；`--max-width 1280`；`--quality 30/95`；`--strips 1/2/8` |
-| 交互 | F3 叠加层显隐、F11 全屏来回切换、窗口拖动与缩放 |
-| 稳定性 | 10 分钟连续运行，观察 fps 与丢帧是否漂移 |
-
-## 8. 打包
+## 9. 打包
 
 ```bash
 cargo build --release
 # 产物：target/release/opendesk.exe
 ```
 
-M1 产物为 `opendesk.exe` 加使用说明；安装器、系统服务与签名不在 M1 范围。
+M2 产物为单 exe；安装器、系统服务、签名不在 M2 范围。
 
-## 9. 排障
+## 10. 排障
 
 | 现象 | 排查 |
 | --- | --- |
-| `cargo build` 报 MSRV 错误 | 确认走 `rust-toolchain.toml` 的 1.97.1，而不是 1.95 stable |
+| `cargo build` 报 MSRV 错误 | 确认走 `rust-toolchain.toml` 的 1.97.1 |
 | 依赖下载失败 | 使用 `--offline`；本机 crates.io 访问受限 |
-| 预览窗口是黑屏、无统计文字 | 叠加层文本必须为 ASCII（默认字体无 CJK）；窗口内部中文会渲染为方块 |
-| 抓屏全黑 | 远程桌面/锁屏会话下 GDI 捕获可能为空；用 `--test-pattern` 区分是采集问题还是渲染问题 |
-| 帧率低 | 看 F3 的采集/编码耗时；用 `OPENDESK_TRACE=1` 定位；降低 `--max-width` 或 `--fps` |
-| 编译报链接错误 | 确认 MSVC 工具链与 Windows SDK |
-| Bevy 首次编译极慢 | 正常现象（本机约 5 分钟）；增量编译会快很多 |
+| 无法创建数据目录 / 拒绝访问 | 设置 `OPENDESK_HOME` 到可写目录（沙箱或受控环境） |
+| 主机启动报端口占用 | 换 `--port`，或结束占用进程（`netstat -ano | findstr 47820`） |
+| 客户端一直 reconnecting | 主机是否监听、防火墙是否放行 TCP、地址/端口是否正确 |
+| 提示配对令牌错误 | 使用主机启动时打印的令牌，或 `%APPDATA%\opendesk\token` 内容 |
+| 提示主机身份不一致 | 主机重装/重置导致；确认后 `--reset-pin` |
+| 预览窗口黑屏、无统计文字 | 叠加层必须 ASCII（默认字体无 CJK）；抓屏问题先用 `--test-pattern` 区分 |
+| 帧率低 | 看 F3 的采集/编码耗时；`OPENDESK_TRACE=1` 定位；降低 `--max-width`/`--fps` |
 
-## 10. 文档约定
+## 11. 文档约定
 
-- 改协议/架构/范围时，同步更新 `docs/` 下对应文档与 [changelog.md](changelog.md)。
-- 命令、版本号以 `cargo --version` 与 `Cargo.toml` 实际内容为准，文档中的版本仅作约束说明。
+- 改协议/架构/范围时，同步更新 `docs/` 对应文档与 [changelog.md](changelog.md)。
+- 命令、版本号以 `cargo --version` 与 `Cargo.toml` 实际内容为准。
