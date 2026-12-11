@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 新增（M3 键鼠输入，2026-12-11）
+
+- 协议 v3：新增 `ClientMsg::Input{seq, event}` 与 `InputEvent`（鼠标移动/按键/滚轮/键盘/ReleaseAll）、
+  稳定数值的 `Key` 枚举；`FrameBegin` 增加 `last_input_seq` 用于输入延迟回执。
+- `src/inject.rs`：Windows `SendInput` 注入（绝对坐标鼠标、左右中/侧键、滚轮、扫描码键盘、
+  扩展键），按键状态跟踪与会话结束时统一释放；`inject=false` 时空实现供测试使用。
+- `src/client.rs`：输入上行通道；读侧改为带缓冲的轮询读取器（20 ms），读超时不再打断消息边界；
+  输入延迟样本（p50/p95）与样本数随 `Stats` 上报；F12/停止时先发 `ReleaseAll`。
+- `src/host.rs`：读线程应用输入并记录最新序号；会话结束释放所有按键；`HostConfig.inject` 控制注入。
+- `src/app.rs`：Bevy 键鼠/滚轮/焦点采集，画面坐标映射（含黑边过滤），`KeyCode → Key` 映射，
+  F3 叠加层显示 `input p50/p95`，F12 先释放再断开。
+- 测试：单元测试增至 18 个（输入事件编解码、按键数值稳定性、扫描码表、延迟分位数、缓冲读取），
+  集成测试增至 7 个（新增输入回执与 p95 < 150 ms 校验）。
+- 已知缺口：真机点击精度/逐键输入/组合键（AC-4/5/6）因会话锁定尚未人工验收，代码与自动化验证已完成。
+
 ### 新增（M2 网络与会话，2026-12-11）
 
 - `src/protocol.rs`：协议 v2——`u32` 长度前缀分帧、手写小端编解码、`ClientMsg`/`ServerMsg`、
@@ -22,20 +37,21 @@
 - 实测（回环 + 合成画面 1280×720）：20.0 fps、7.5 Mbps、RTT < 1 ms；主机离线启动客户端后
   恢复主机，客户端自动重连成功。
 
-### 变更
+### 变更（M2/M3）
 
 - 传输层由设计稿的 QUIC/TLS 改为明文 TCP + 手写协议（依赖不可得），差异与替换计划见
   [protocol.md](protocol.md#1-传输层)。
 - 安全模型相应下调：令牌仅用于误连防护，身份固定无法抵御主动 MITM（见 protocol.md §9）。
+- 协议版本升至 v3；M2 的 6 个集成测试扩充为 7 个。
 - `.gitignore` 忽略本地运行数据目录 `/.opendesk`。
 
 ### 文档
 
-- [protocol.md](protocol.md)：重写为 v2 实现版（TCP、消息表、认证与限速、帧传输、安全现状、QUIC 替换点）。
-- [architecture.md](architecture.md)：M1/M2 实现状态、线程模型、实际目录结构、数据文件与限制。
-- [development.md](development.md)：M2 命令与验收步骤、数据目录覆盖、测试清单、排障。
-- [mvp.md](mvp.md)：M2 标记完成并附实测；用户流程、AC-8 措辞与传输偏差说明更新。
-- [README.md](../README.md)、[README.md](README.md)：状态、快速开始与限制更新。
+- [protocol.md](protocol.md)：v3——输入事件、按键表、`last_input_seq` 回执与延迟测量、安全现状更新。
+- [architecture.md](architecture.md)：M3 输入链路（采集 → 协议 → `SendInput`）、线程模型、目录与测试更新。
+- [development.md](development.md)：M3 验收步骤（含锁屏/UIPI 说明）、测试数量、输入排障。
+- [mvp.md](mvp.md)：M3 实现完成（真机键鼠验收待补）与自动化验证记录。
+- [README.md](../README.md)、[README.md](README.md)：状态、快捷键、限制与测试数量更新。
 
 ## M1 本机画面回环（2026-12-10）
 
