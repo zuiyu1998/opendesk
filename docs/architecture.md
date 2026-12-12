@@ -179,7 +179,7 @@ Bevy 主线程（ECS）
 
 ## 8. 配置与数据文件
 
-数据目录：`%APPDATA%\opendesk`；可用环境变量 `OPENDESK_HOME` 覆盖（测试、便携运行）。
+数据目录：`%APPDATA%\opendesk`；不可写时自动回退到 exe 同目录 `.opendesk`、再退到当前目录 `.opendesk`；`OPENDESK_HOME` 可显式覆盖（显式设置时不回退）。
 
 | 文件 | 内容 |
 | --- | --- |

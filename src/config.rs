@@ -15,10 +15,37 @@ pub struct Store {
 
 impl Store {
     /// 使用默认数据目录（必要时创建）。
+    ///
+    /// 若默认位置不可写（例如受限的终端/沙箱只允许工作区写入），依次回退到
+    /// 程序所在目录下的 `.opendesk`、当前目录下的 `.opendesk`；显式设置
+    /// `OPENDESK_HOME` 时不做回退，避免掩盖配置错误。
     pub fn default_store() -> Result<Self> {
-        let dir = data_dir();
-        fs::create_dir_all(&dir).with_context(|| format!("无法创建数据目录 {}", dir.display()))?;
-        Ok(Self { dir })
+        let primary = data_dir();
+        if let Err(primary_err) = Self::at(&primary) {
+            if std::env::var_os("OPENDESK_HOME").is_some() {
+                return Err(primary_err.context("OPENDESK_HOME 指向的目录不可用，请检查路径或权限"));
+            }
+            let mut last_err = primary_err;
+            for candidate in fallback_dirs(&primary) {
+                match Self::at(&candidate) {
+                    Ok(store) => {
+                        eprintln!(
+                            "警告: 数据目录 {} 不可写（{last_err:#}），改用 {}；可用 OPENDESK_HOME 覆盖",
+                            primary.display(),
+                            candidate.display()
+                        );
+                        return Ok(store);
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            return Err(last_err.context(format!(
+                "无法创建任何数据目录（首选 {}）。请设置 OPENDESK_HOME 指向可写目录，\
+                 或将程序移到可写路径后运行",
+                primary.display()
+            )));
+        }
+        Self::at(&primary)
     }
 
     /// 指定目录（测试用）。
@@ -204,6 +231,24 @@ pub fn data_dir() -> PathBuf {
         return PathBuf::from(appdata).join("opendesk");
     }
     PathBuf::from(".opendesk")
+}
+
+/// 默认目录不可写时的候选目录（按优先级）。
+fn fallback_dirs(primary: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let dir = parent.join(".opendesk");
+        if dir != primary {
+            candidates.push(dir);
+        }
+    }
+    let cwd_dir = PathBuf::from(".opendesk");
+    if cwd_dir != primary {
+        candidates.push(cwd_dir);
+    }
+    candidates
 }
 
 fn write_private(path: &Path, content: &str) -> Result<()> {

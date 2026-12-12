@@ -196,7 +196,7 @@ M2 产物为单 exe；安装器、系统服务、签名不在 M2 范围。
 | --- | --- |
 | `cargo build` 报 MSRV 错误 | 确认走 `rust-toolchain.toml` 的 1.97.1 |
 | 依赖下载失败 | 使用 `--offline`；本机 crates.io 访问受限 |
-| 无法创建数据目录 / 拒绝访问 | 设置 `OPENDESK_HOME` 到可写目录（沙箱或受控环境） |
+| 无法创建数据目录 / 拒绝访问 | 设置 `OPENDESK_HOME` 到可写目录；从受限终端（如只允许工作区写入的沙箱）运行时，程序会自动回退到 exe 同目录/当前目录的 `.opendesk` 并打印警告 |
 | 主机启动报端口占用 | 换 `--port`，或结束占用进程（`netstat -ano | findstr 47820`） |
 | 客户端一直 reconnecting | 主机是否监听、防火墙是否放行 TCP、地址/端口是否正确 |
 | 提示配对令牌错误 | 使用主机启动时打印的令牌，或 `%APPDATA%\opendesk\token` 内容 |

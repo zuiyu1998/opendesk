@@ -37,6 +37,7 @@ cargo run --release -- --test-pattern --headless 10  # < 18 fps 时退出码 2
 - 日志：`%APPDATA%\opendesk\logs\opendesk.log.YYYY-MM-DD`（按天滚动），包含 `session_id`、
   对端地址与错误信息；同时输出到 stderr。
 - 数据文件：`token`（配对令牌）、`cert.der`/`key.der`（自签证书）、`pins`（客户端固定指纹）。
+- 若 `%APPDATA%` 不可写（受限终端/沙箱），程序会回退到 exe 同目录的 `.opendesk` 或当前目录 `.opendesk` 并打印警告；可用 `OPENDESK_HOME` 显式指定。
 
 ## 打包
 

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### 修复（2026-12-12）
+
+- 数据目录不可写时不再直接失败：`Store::default_store` 在 `%APPDATA%\opendesk` 创建失败（如受限终端/沙箱）
+  时回退到 exe 同目录 `.opendesk` 或当前目录 `.opendesk`，打印警告并继续运行；显式设置
+  `OPENDESK_HOME` 时保持严格失败并给出路径/权限提示。
+
 ### 新增（M4 发布加固，2026-12-12）
 
 - `config.toml`（`serde` + `toml`）：首次运行生成默认配置，含 `[host]` / `[client]` / `[log]`；
@@ -21,7 +27,7 @@
   主机 RSS 前后段中位数 24.7 → 20.3 MB（增长 -17.8%），客户端 18.9 → 15.3 MB（-19.3%），
   无持续增长；全程 min–max 为 17.4–28.4 MB / 15.0–19.7 MB（堆分配波动，非单调增长）。
 - **发布物**：`dist/opendesk-0.1.0-win64.zip`（23.2 MB），`opendesk.exe` SHA256
-  `268117cc6bba7513490138545301773ca986edfa00cb883f7764d4091bcc443c`，内含 README、
+  `92f99d8f346dcd7c7afe6d19ad3808cdade76a16e450a58a9dbeb8d125cbce5f`，内含 README、
   `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
 
 ### 新增（QUIC/TLS 与 enigo，2026-12-12）
