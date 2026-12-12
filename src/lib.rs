@@ -13,6 +13,7 @@ pub mod host;
 pub mod inject;
 pub mod pipeline;
 pub mod protocol;
+pub mod transport;
 
 pub use capture::SourceKind;
 pub use client::ClientConfig;

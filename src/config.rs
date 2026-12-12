@@ -46,24 +46,6 @@ impl Store {
         Ok(token)
     }
 
-    /// 读取或生成主机身份（32 字节随机数）。
-    pub fn server_id(&self) -> Result<[u8; 32]> {
-        let path = self.dir.join("server_id");
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(bytes) = hex_decode(text.trim())
-            && bytes.len() == 32
-        {
-            let mut id = [0u8; 32];
-            id.copy_from_slice(&bytes);
-            return Ok(id);
-        }
-        let id = random_bytes(32);
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&id);
-        write_private(&path, &hex_encode(&arr))?;
-        Ok(arr)
-    }
-
     /// 读取客户端为某地址固定下来的主机身份。
     pub fn load_pin(&self, addr: &str) -> Result<Option<[u8; 32]>> {
         let path = self.dir.join("pins");
@@ -232,7 +214,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = std::path::PathBuf::from("target/test-tmp").join(format!(
             "opendesk-test-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -261,10 +243,6 @@ mod tests {
         let token = store.token().unwrap();
         assert_eq!(token.len(), 64);
         assert_eq!(store.token().unwrap(), token);
-
-        let id = store.server_id().unwrap();
-        assert_eq!(store.server_id().unwrap(), id);
-        assert_ne!(id, [0u8; 32]);
     }
 
     #[test]

@@ -9,7 +9,13 @@ readme = "README.md"
 [dependencies]
 anyhow = "1.0"
 crossbeam-channel = "0.5"
+enigo = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+quinn = { version = "0.11", features = ["runtime-tokio", "rustls", "ring"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 
 [dependencies.bevy]
 version = "0.20.1"
@@ -30,7 +36,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
     "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -39,3 +44,11 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[profile.dev.package.ring]
+debug = 0
+
+# 本机 MSVC（14.40）在 cc-rs 传入 /Z7 时会报 D8050（c1.dll 无法写入调试记录），
+# 关闭构建脚本的调试信息以规避；Rust 代码自身的调试信息不受影响。
+[profile.dev.build-override]
+debug = 0

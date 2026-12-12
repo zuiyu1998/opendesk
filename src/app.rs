@@ -11,13 +11,14 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::text::FontSize;
 use bevy::ui::Display;
 use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, bounded};
 
 use crate::capture::{self, SourceKind};
 use crate::client::{self, ClientConfig, ClientEvent};
 use crate::decode::DecodedFrame;
 use crate::pipeline::{self, PipelineConfig, PipelineStats};
 use crate::protocol::{InputEvent, Key, MouseButton as ProtoMouseButton};
+use tokio::sync::mpsc::Sender as InputSender;
 
 #[derive(Component)]
 struct VideoSprite;
@@ -136,7 +137,7 @@ struct LocalFeed {
 #[derive(Resource)]
 struct ClientFeed {
     events: Receiver<ClientEvent>,
-    inputs: Sender<InputEvent>,
+    inputs: InputSender<InputEvent>,
     stop: Arc<AtomicBool>,
     config: ClientConfig,
     running: bool,
@@ -217,9 +218,13 @@ pub fn run_client(config: ClientConfig) -> anyhow::Result<()> {
 
 fn start_client_thread(
     config: &ClientConfig,
-) -> (Receiver<ClientEvent>, Sender<InputEvent>, Arc<AtomicBool>) {
+) -> (
+    Receiver<ClientEvent>,
+    InputSender<InputEvent>,
+    Arc<AtomicBool>,
+) {
     let (event_tx, event_rx) = bounded(32);
-    let (input_tx, input_rx) = bounded(256);
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(256);
     let stop = Arc::new(AtomicBool::new(false));
     client::spawn(config.clone(), event_tx, input_rx, Arc::clone(&stop));
     (event_rx, input_tx, stop)

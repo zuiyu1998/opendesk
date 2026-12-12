@@ -1,30 +1,30 @@
-//! 主机会话：监听 TCP，认证握手后持续发送编码帧。
+//! 主机会话：QUIC/TLS 监听、认证、帧发送与输入注入。
 //!
-//! 线程结构（与 `docs/architecture.md` 第 5.1 节一致）：
-//! - 当前线程：读握手、发送帧、每秒发 Stats；
-//! - 读线程：处理 Ping → Pong、Bye；
-//! - 捕获线程：GDI/合成画面 → 有界通道(1)；
-//! - 编码线程：条纹并行 JPEG → 有界通道(2)。
+//! 线程/任务结构：
+//! - tokio 主任务：accept 与每连接的写任务（帧、Stats、Pong）；
+//! - tokio 读任务：Ping/Input/Bye，输入经 enigo 注入；
+//! - 采集线程与编码线程：标准线程，输出经 tokio mpsc 交给写任务。
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use tokio::sync::Notify;
 
 use crate::capture::{self, Frame, FrameSource, SourceKind};
 use crate::config::{self, Store, constant_time_eq, hex_encode};
 use crate::encode::{self, EncodedFrame};
+use crate::inject;
 use crate::pipeline::PipelineConfig;
 use crate::protocol::{
     self, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, decode_client, encode_server,
-    read_message, write_message,
 };
+use crate::transport;
 
 /// 主机运行参数。
 #[derive(Debug, Clone)]
@@ -58,11 +58,10 @@ impl Default for HostConfig {
 /// 认证失败限速：同一 IP 在 60 s 内失败 3 次后，拒绝 60 s。
 #[derive(Clone, Default)]
 pub struct AuthLimiter {
-    attempts: Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
 
 impl AuthLimiter {
-    /// 该 IP 是否处于封禁窗口。
     pub fn blocked(&self, ip: IpAddr) -> bool {
         let Ok(map) = self.attempts.lock() else {
             return false;
@@ -93,6 +92,8 @@ impl AuthLimiter {
 
 /// 启动主机服务（阻塞）。
 pub fn run(config: HostConfig) -> Result<()> {
+    transport::install_crypto_provider();
+
     let store = Store::default_store()?;
     let token = if config.require_auth {
         match &config.token {
@@ -102,13 +103,13 @@ pub fn run(config: HostConfig) -> Result<()> {
     } else {
         String::new()
     };
-    let server_id = store.server_id()?;
+    let cert = transport::load_or_create_cert(store.dir())?;
 
-    let listener = TcpListener::bind((config.bind.as_str(), config.port))
-        .with_context(|| format!("无法监听 {}:{}", config.bind, config.port))?;
-    let limiter = AuthLimiter::default();
-    println!("opendesk host 监听 {}:{}", config.bind, config.port);
-    println!("主机身份: {}", hex_encode(&server_id));
+    println!(
+        "opendesk host 监听 {}:{}（QUIC + TLS 1.3）",
+        config.bind, config.port
+    );
+    println!("证书指纹: {}", hex_encode(&cert.fingerprint));
     if config.require_auth {
         match config.token {
             Some(_) => println!("认证: 使用 --token 指定的令牌"),
@@ -119,84 +120,104 @@ pub fn run(config: HostConfig) -> Result<()> {
     }
     println!("等待客户端连接（Ctrl+C 退出）…");
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let peer = stream
-                    .peer_addr()
-                    .map(|addr| addr.to_string())
-                    .unwrap_or_else(|_| "未知".into());
-                println!("[host] 客户端连接: {peer}");
-                match serve_connection(stream, &config, &token, server_id, &limiter) {
-                    Ok(()) => println!("[host] 会话结束: {peer}"),
-                    Err(err) => eprintln!("[host] 会话异常结束: {err:#}"),
-                }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("创建 tokio 运行时失败")?;
+    runtime.block_on(async move {
+        let addr: SocketAddr = format!("{}:{}", config.bind, config.port)
+            .parse()
+            .with_context(|| format!("监听地址 {}:{} 非法", config.bind, config.port))?;
+        let endpoint = Endpoint::server(transport::server_config(&cert)?, addr)
+            .with_context(|| format!("无法在 {addr} 启动 QUIC 监听"))?;
+        accept_loop(endpoint, config, token, AuthLimiter::default()).await
+    })
+}
+
+/// QUIC 接受循环（供 `run` 与测试复用）。
+pub async fn accept_loop(
+    endpoint: Endpoint,
+    config: HostConfig,
+    token: String,
+    limiter: AuthLimiter,
+) -> Result<()> {
+    loop {
+        let Some(incoming) = endpoint.accept().await else {
+            break;
+        };
+        let conn = match incoming.await {
+            Ok(conn) => conn,
+            Err(err) => {
+                eprintln!("[host] QUIC 握手失败: {err}");
+                continue;
             }
-            Err(err) => eprintln!("[host] accept 失败: {err}"),
-        }
+        };
+        let peer = conn.remote_address();
+        println!("[host] 客户端连接: {peer}");
+        let config = config.clone();
+        let token = token.clone();
+        let limiter = limiter.clone();
+        tokio::spawn(async move {
+            match serve_connection(conn, config, token, limiter).await {
+                Ok(()) => println!("[host] 会话结束: {peer}"),
+                Err(err) => eprintln!("[host] 会话异常结束: {err:#}"),
+            }
+        });
     }
     Ok(())
 }
 
-/// 处理单个客户端连接（握手 + 串流），供 `run` 与集成测试使用。
-pub fn serve_connection(
-    mut stream: TcpStream,
-    config: &HostConfig,
-    token: &str,
-    server_id: [u8; 32],
-    limiter: &AuthLimiter,
+async fn serve_connection(
+    conn: Connection,
+    config: HostConfig,
+    token: String,
+    limiter: AuthLimiter,
 ) -> Result<()> {
-    stream.set_nodelay(true).context("设置 TCP_NODELAY 失败")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .context("设置读超时失败")?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .context("设置写超时失败")?;
-
-    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
-    if let Some(ip) = peer_ip
-        && limiter.blocked(ip)
-    {
-        let _ = send_error(
-            &mut stream,
-            ErrorCode::Unauthorized,
-            "认证失败次数过多，请 60 秒后再试",
-        );
-        bail!("IP {ip} 认证失败次数过多，暂时拒绝");
-    }
+    let peer_ip = conn.remote_address().ip();
+    let (mut send, mut recv) = conn.accept_bi().await.context("等待客户端双向流失败")?;
 
     // ---- 握手 ----
-    let payload = read_message(&mut stream).context("读取 Hello 失败")?;
+    let payload = transport::read_message(&mut recv)
+        .await
+        .context("读取 Hello 失败")?;
     let hello = decode_client(&payload).context("解析 Hello 失败")?;
     let ClientMsg::Hello {
         version,
         token: client_token,
     } = hello
     else {
-        let _ = send_error(&mut stream, ErrorCode::Protocol, "握手消息必须是 Hello");
+        let _ = send_error(&mut send, ErrorCode::Protocol, "握手消息必须是 Hello").await;
         bail!("客户端未发送 Hello");
     };
 
     if version != PROTOCOL_VERSION {
-        let _ = send_error(
-            &mut stream,
+        reject(
+            &conn,
+            &mut send,
             ErrorCode::VersionMismatch,
             &format!("协议版本 {version}，主机要求 {PROTOCOL_VERSION}"),
-        );
+        )
+        .await;
         bail!("协议版本不匹配: 客户端 {version}");
     }
 
+    if limiter.blocked(peer_ip) {
+        let _ = send_error(
+            &mut send,
+            ErrorCode::Unauthorized,
+            "认证失败次数过多，请 60 秒后再试",
+        )
+        .await;
+        bail!("IP {peer_ip} 认证失败次数过多，暂时拒绝");
+    }
+
     if config.require_auth && !constant_time_eq(client_token.as_bytes(), token.as_bytes()) {
-        if let Some(ip) = peer_ip {
-            limiter.record_failure(ip);
-        }
-        let _ = send_error(&mut stream, ErrorCode::Unauthorized, "配对令牌错误");
+        limiter.record_failure(peer_ip);
+        reject(&conn, &mut send, ErrorCode::Unauthorized, "配对令牌错误").await;
         bail!("认证失败");
     }
-    if let Some(ip) = peer_ip {
-        limiter.record_success(ip);
-    }
+    limiter.record_success(peer_ip);
 
     let session_id = u64::from_le_bytes(
         config::random_bytes(8)
@@ -206,177 +227,152 @@ pub fn serve_connection(
     let welcome = ServerMsg::Welcome {
         version: PROTOCOL_VERSION,
         session_id,
-        server_id,
         fps: config.pipeline.fps as u16,
         strips: config.pipeline.strips as u16,
         quality: config.pipeline.jpeg_quality,
     };
-    write_message(&mut stream, &encode_server(&welcome)).context("发送 Welcome 失败")?;
+    transport::write_message(&mut send, &encode_server(&welcome))
+        .await
+        .context("发送 Welcome 失败")?;
 
-    stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .context("设置读超时失败")?;
-
+    // ---- 采集 / 编码 ----
     let stop = Arc::new(AtomicBool::new(false));
-    let last_input_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let writer = Arc::new(std::sync::Mutex::new(
-        stream.try_clone().context("克隆 TCP 连接失败")?,
-    ));
-    let inject_enabled = config.inject;
-
-    // ---- 读线程：Ping/Pong、输入注入、Bye ----
-    {
-        let writer = Arc::clone(&writer);
-        let stop = Arc::clone(&stop);
-        let last_input_seq = Arc::clone(&last_input_seq);
-        thread::Builder::new()
-            .name("opendesk-host-read".into())
-            .spawn(move || {
-                let mut reader = stream;
-                let mut sink = crate::inject::open(inject_enabled);
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match read_message(&mut reader) {
-                        Ok(payload) => match decode_client(&payload) {
-                            Ok(ClientMsg::Ping { seq }) => {
-                                let pong = encode_server(&ServerMsg::Pong { seq });
-                                if let Ok(mut writer) = writer.lock() {
-                                    let _ = write_message(&mut *writer, &pong);
-                                }
-                            }
-                            Ok(ClientMsg::Input { seq, event }) => {
-                                sink.apply(&event);
-                                last_input_seq.store(seq, Ordering::Relaxed);
-                            }
-                            Ok(ClientMsg::Bye { reason }) => {
-                                println!("[host] 客户端主动断开: {reason}");
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            Ok(ClientMsg::Hello { .. }) => {
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            Err(err) => {
-                                eprintln!("[host] 控制消息解析失败: {err:#}");
-                                stop.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        },
-                        Err(err) => {
-                            // 读超时用于周期性检查 stop，属正常
-                            if let Some(io_err) = err.downcast_ref::<std::io::Error>()
-                                && matches!(
-                                    io_err.kind(),
-                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
-                                )
-                            {
-                                continue;
-                            }
-                            stop.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                }
-                // 会话结束：释放所有按下的键与鼠标键，避免主机按键卡住
-                sink.release_all();
-            })
-            .context("创建读线程失败")?;
-    }
-
-    // ---- 采集 / 编码线程 ----
-    let source = capture::open(config.source, config.pipeline.max_width)?;
+    let stop_notify = Arc::new(Notify::new());
+    let last_input = Arc::new(AtomicU32::new(0));
     let stats = Arc::new(HostStats::default());
-    let (raw_tx, raw_rx) = bounded::<Frame>(1);
-    let (enc_tx, enc_rx) = bounded::<EncodedFrame>(2);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<EncodedFrame>(2);
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
 
-    spawn_capture(
+    let source = capture::open(config.source, config.pipeline.max_width)?;
+    spawn_encode_pipeline(
         source,
-        raw_tx,
-        raw_rx.clone(),
-        Arc::clone(&stats),
-        Arc::clone(&stop),
-        config.pipeline.fps,
-    );
-    spawn_encode(
-        raw_rx,
-        enc_tx,
-        enc_rx.clone(),
+        frame_tx,
         Arc::clone(&stats),
         Arc::clone(&stop),
         config.pipeline,
     );
 
-    // ---- 发送循环 ----
-    let session_start = Instant::now();
-    let mut sent_frames = 0u64;
-    let mut last_stats = Instant::now();
-    let mut stats_frames = 0u32;
+    let reader = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        let stop_notify = Arc::clone(&stop_notify);
+        let last_input = Arc::clone(&last_input);
+        let inject_enabled = config.inject;
+        async move {
+            read_control(recv, inject_enabled, last_input, ctrl_tx, stop, stop_notify).await;
+        }
+    });
 
-    let mut writer_guard = writer
-        .lock()
-        .map_err(|err| anyhow::anyhow!("获取写锁失败: {err}"))?;
-    while !stop.load(Ordering::Relaxed) {
-        let encoded = match enc_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(frame) => frame,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        };
-        match write_frame(
-            &mut writer_guard,
-            &encoded,
-            session_start,
-            last_input_seq.load(Ordering::Relaxed),
-        ) {
-            Ok(()) => {
+    // ---- 写任务：帧 + 控制消息 + 每秒 Stats ----
+    let mut sent_frames = 0u64;
+    let mut stats_frames = 0u32;
+    let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+    let close_reason: &str;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            close_reason = "客户端断开";
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_notify.notified() => {
+                close_reason = "客户端断开";
+                break;
+            }
+            Some(payload) = ctrl_rx.recv() => {
+                transport::write_message(&mut send, &payload).await.context("发送 Pong 失败")?;
+            }
+            Some(frame) = frame_rx.recv() => {
+                write_frame(&mut send, &frame, last_input.load(Ordering::Relaxed))
+                    .await
+                    .context("发送帧失败")?;
                 sent_frames += 1;
                 stats_frames += 1;
             }
-            Err(err) => {
-                eprintln!("[host] 发送帧失败: {err:#}");
-                stop.store(true, Ordering::Relaxed);
-                break;
+            _ = stats_tick.tick() => {
+                let stats_msg = ServerMsg::Stats {
+                    fps: stats_frames.min(u16::MAX as u32) as u16,
+                    encode_ms: stats.last_encode_ms() as u16,
+                    dropped: stats.dropped(),
+                };
+                transport::write_message(&mut send, &encode_server(&stats_msg))
+                    .await
+                    .context("发送 Stats 失败")?;
+                stats_frames = 0;
             }
-        }
-
-        if last_stats.elapsed() >= Duration::from_secs(1) {
-            let stats_msg = ServerMsg::Stats {
-                fps: stats_frames.min(u16::MAX as u32) as u16,
-                encode_ms: stats.last_encode_ms() as u16,
-                dropped: stats.dropped(),
-            };
-            if write_message(&mut *writer_guard, &encode_server(&stats_msg)).is_err() {
-                break;
-            }
-            stats_frames = 0;
-            last_stats = Instant::now();
         }
     }
 
     stop.store(true, Ordering::Relaxed);
-    drop(writer_guard);
-    let _ = writer.lock().map(|mut w| w.flush());
+    reader.abort();
+    let _ = send.finish();
+    conn.close(0u32.into(), b"session ended");
     println!(
-        "[host] 会话结束：发送 {sent_frames} 帧，丢弃 {} 帧",
+        "[host] 会话结束（{close_reason}）：发送 {sent_frames} 帧，丢弃 {} 帧",
         stats.dropped()
     );
     Ok(())
 }
 
-fn send_error(stream: &mut TcpStream, code: ErrorCode, message: &str) -> Result<()> {
+async fn read_control(
+    mut recv: RecvStream,
+    inject_enabled: bool,
+    last_input: Arc<AtomicU32>,
+    ctrl_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+) {
+    let mut sink = inject::open(inject_enabled);
+    loop {
+        let payload = match transport::read_message(&mut recv).await {
+            Ok(payload) => payload,
+            Err(_) => break,
+        };
+        match decode_client(&payload) {
+            Ok(ClientMsg::Ping { seq }) => {
+                let pong = encode_server(&ServerMsg::Pong { seq });
+                let _ = ctrl_tx.try_send(pong);
+            }
+            Ok(ClientMsg::Input { seq, event }) => {
+                sink.apply(&event);
+                last_input.store(seq, Ordering::Relaxed);
+            }
+            Ok(ClientMsg::Bye { reason }) => {
+                println!("[host] 客户端主动断开: {reason}");
+                break;
+            }
+            Ok(ClientMsg::Hello { .. }) => break,
+            Err(err) => {
+                eprintln!("[host] 控制消息解析失败: {err:#}");
+                break;
+            }
+        }
+    }
+    // 会话结束：释放所有按下的键与鼠标键，避免主机按键卡住
+    sink.release_all();
+    stop.store(true, Ordering::Relaxed);
+    stop_notify.notify_waiters();
+}
+
+/// 发送错误后等待片刻再关闭连接，确保对端能读到 `Error` 再看到连接关闭。
+async fn reject(conn: &Connection, send: &mut SendStream, code: ErrorCode, message: &str) {
+    let _ = send_error(send, code, message).await;
+    let _ = send.finish();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn.close(1u32.into(), b"rejected");
+}
+
+async fn send_error(send: &mut SendStream, code: ErrorCode, message: &str) -> Result<()> {
     let msg = ServerMsg::Error {
         code,
         message: message.to_string(),
     };
-    write_message(stream, &encode_server(&msg))
+    transport::write_message(send, &encode_server(&msg)).await
 }
 
-fn write_frame(
-    writer: &mut TcpStream,
+async fn write_frame(
+    send: &mut SendStream,
     frame: &EncodedFrame,
-    session_start: Instant,
     last_input_seq: u32,
 ) -> Result<()> {
     let begin = ServerMsg::FrameBegin {
@@ -384,11 +380,11 @@ fn write_frame(
         width: frame.width,
         height: frame.height,
         strips: frame.strips.len() as u16,
-        capture_ts_ms: session_start.elapsed().as_millis() as u64,
+        capture_ts_ms: 0,
         encode_ms: frame.encode_ms as u16,
         last_input_seq,
     };
-    write_message(writer, &encode_server(&begin))?;
+    transport::write_message(send, &encode_server(&begin)).await?;
     for (index, strip) in frame.strips.iter().enumerate() {
         let msg = ServerMsg::Strip {
             frame_id: frame.id,
@@ -397,12 +393,13 @@ fn write_frame(
             height: strip.height,
             data: strip.data.clone(),
         };
-        write_message(writer, &encode_server(&msg))?;
+        transport::write_message(send, &encode_server(&msg)).await?;
     }
-    write_message(
-        writer,
+    transport::write_message(
+        send,
         &encode_server(&ServerMsg::FrameEnd { frame_id: frame.id }),
     )
+    .await
 }
 
 #[derive(Default)]
@@ -422,75 +419,88 @@ impl HostStats {
     }
 }
 
-fn spawn_capture(
-    mut source: Box<dyn FrameSource>,
-    tx: Sender<Frame>,
-    rx: Receiver<Frame>,
-    stats: Arc<HostStats>,
-    stop: Arc<AtomicBool>,
-    fps: f32,
-) {
-    let interval = Duration::from_secs_f32(1.0 / fps.max(1.0));
-    thread::Builder::new()
-        .name("opendesk-host-capture".into())
-        .spawn(move || {
-            let mut deadline = Instant::now();
-            while !stop.load(Ordering::Relaxed) {
-                match source.next_frame() {
-                    Ok(frame) => {
-                        stats.captured.fetch_add(1, Ordering::Relaxed);
-                        if push_latest(&tx, &rx, frame) {
-                            stats.dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("[host] 采集失败，停止会话: {err:#}");
-                        stop.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                }
-                deadline += interval;
-                let now = Instant::now();
-                if deadline > now {
-                    thread::sleep(deadline - now);
-                } else {
-                    deadline = now;
-                }
-            }
-        })
-        .expect("无法创建采集线程");
-}
-
-fn spawn_encode(
-    raw_rx: Receiver<Frame>,
-    tx: Sender<EncodedFrame>,
-    rx: Receiver<EncodedFrame>,
+/// 采集线程 + 编码线程，最终把 `EncodedFrame` 送入 tokio 通道。
+fn spawn_encode_pipeline(
+    source: Box<dyn FrameSource>,
+    frame_tx: tokio::sync::mpsc::Sender<EncodedFrame>,
     stats: Arc<HostStats>,
     stop: Arc<AtomicBool>,
     config: PipelineConfig,
 ) {
-    thread::Builder::new()
-        .name("opendesk-host-encode".into())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let Ok(frame) = raw_rx.recv_timeout(Duration::from_millis(500)) else {
-                    continue;
-                };
-                match encode::encode(frame, config.max_width, config.jpeg_quality, config.strips) {
-                    Ok(encoded) => {
-                        stats.encoded.fetch_add(1, Ordering::Relaxed);
-                        stats
-                            .last_encode_ms
-                            .store(encoded.encode_ms as u64, Ordering::Relaxed);
-                        if push_latest(&tx, &rx, encoded) {
-                            stats.dropped.fetch_add(1, Ordering::Relaxed);
+    let (raw_tx, raw_rx) = bounded::<Frame>(1);
+    let raw_rx_for_drop = raw_rx.clone();
+
+    // 采集线程
+    {
+        let stats = Arc::clone(&stats);
+        let stop = Arc::clone(&stop);
+        let interval = Duration::from_secs_f32(1.0 / config.fps.max(1.0));
+        let mut source = source;
+        std::thread::Builder::new()
+            .name("opendesk-host-capture".into())
+            .spawn(move || {
+                let mut deadline = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    match source.next_frame() {
+                        Ok(frame) => {
+                            stats.captured.fetch_add(1, Ordering::Relaxed);
+                            if push_latest(&raw_tx, &raw_rx_for_drop, frame) {
+                                stats.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[host] 采集失败，停止会话: {err:#}");
+                            stop.store(true, Ordering::Relaxed);
+                            return;
                         }
                     }
-                    Err(err) => eprintln!("[host] 编码失败: {err:#}"),
+                    deadline += interval;
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    } else {
+                        deadline = now;
+                    }
                 }
-            }
-        })
-        .expect("无法创建编码线程");
+            })
+            .expect("无法创建采集线程");
+    }
+
+    // 编码线程
+    {
+        let stop = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("opendesk-host-encode".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(frame) = raw_rx.recv_timeout(Duration::from_millis(500)) else {
+                        continue;
+                    };
+                    match encode::encode(
+                        frame,
+                        config.max_width,
+                        config.jpeg_quality,
+                        config.strips,
+                    ) {
+                        Ok(encoded) => {
+                            stats.encoded.fetch_add(1, Ordering::Relaxed);
+                            stats
+                                .last_encode_ms
+                                .store(encoded.encode_ms as u64, Ordering::Relaxed);
+                            match frame_tx.try_send(encoded) {
+                                Ok(()) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                            }
+                        }
+                        Err(err) => eprintln!("[host] 编码失败: {err:#}"),
+                    }
+                }
+            })
+            .expect("无法创建编码线程");
+    }
 }
 
 /// 有界通道投递最新值：满时丢弃最旧的，返回是否发生丢弃。

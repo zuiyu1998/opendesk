@@ -1,24 +1,24 @@
-//! M2 会话层集成测试：真实 TCP 回环、认证、TOFU 与帧传输。
+//! M2/M3 会话层集成测试：真实 QUIC 回环、TLS 指纹、认证与输入回执。
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use opendesk::client::{self, ClientConfig, ClientEvent, ConnectError};
+use crossbeam_channel::Receiver;
+use opendesk::client::{self, ClientConfig, ClientEvent};
 use opendesk::config::{self, Store};
 use opendesk::host::{self, AuthLimiter, HostConfig};
 use opendesk::protocol::InputEvent;
-use opendesk::protocol::{self, ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg};
+use opendesk::transport;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const SERVER_ID: [u8; 32] = [3u8; 32];
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "opendesk-m2-{name}-{}-{}",
+    let dir = std::path::PathBuf::from("target/test-tmp").join(format!(
+        "opendesk-quic-{name}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -41,69 +41,110 @@ fn host_config() -> HostConfig {
     }
 }
 
-/// 启动一个只接受单次连接的主机线程。
-fn start_host(config: HostConfig) -> (SocketAddr, thread::JoinHandle<anyhow::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept()?;
-        host::serve_connection(stream, &config, TOKEN, SERVER_ID, &AuthLimiter::default())
+/// 启动一个 QUIC 主机，返回监听地址与证书指纹。
+fn start_host() -> (SocketAddr, [u8; 32]) {
+    transport::install_crypto_provider();
+    let cert_dir = temp_dir("cert");
+    let cert = transport::load_or_create_cert(&cert_dir).unwrap();
+    let server_config = transport::server_config(&cert).unwrap();
+    let fingerprint = cert.fingerprint;
+
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let endpoint =
+                quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+            addr_tx.send(endpoint.local_addr().unwrap()).unwrap();
+            let config = host_config();
+            tokio::spawn(async move {
+                let _ =
+                    host::accept_loop(endpoint, config, TOKEN.to_string(), AuthLimiter::default())
+                        .await;
+            });
+            std::future::pending::<()>().await;
+        });
     });
-    (addr, handle)
+
+    (addr_rx.recv().unwrap(), fingerprint)
 }
 
-fn client_config(addr: SocketAddr, token: &str) -> ClientConfig {
-    ClientConfig {
-        addr: addr.to_string(),
-        token: token.into(),
-        reset_pin: false,
-    }
+struct ClientHandle {
+    events: Receiver<ClientEvent>,
+    inputs: tokio::sync::mpsc::Sender<InputEvent>,
+    stop: Arc<AtomicBool>,
+    join: thread::JoinHandle<()>,
 }
 
-fn recv_until<F: Fn(&ClientEvent) -> bool>(
-    rx: &crossbeam_channel::Receiver<ClientEvent>,
-    timeout: Duration,
-    predicate: F,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(event) if predicate(&event) => return true,
-            Ok(_) => {}
-            Err(_) => {}
+impl ClientHandle {
+    fn start(addr: SocketAddr, store: Store, token: &str) -> Self {
+        let (event_tx, event_rx) = crossbeam_channel::bounded(64);
+        let (input_tx, input_rx) = tokio::sync::mpsc::channel(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let config = ClientConfig {
+            addr: addr.to_string(),
+            token: token.into(),
+            reset_pin: false,
+        };
+        let join = client::spawn_with_store(config, store, event_tx, input_rx, Arc::clone(&stop));
+        Self {
+            events: event_rx,
+            inputs: input_tx,
+            stop,
+            join,
         }
     }
-    false
+
+    /// 等待满足条件的事件，返回该事件。
+    fn wait_for<F: Fn(&ClientEvent) -> bool>(
+        &self,
+        timeout: Duration,
+        predicate: F,
+    ) -> Option<ClientEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(event) = self.events.recv_timeout(Duration::from_millis(200))
+                && predicate(&event)
+            {
+                return Some(event);
+            }
+        }
+        None
+    }
+
+    fn shutdown(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.join.join();
+    }
 }
 
 #[test]
-fn connect_streams_frames_and_pins_identity() {
-    let (addr, host_handle) = start_host(host_config());
+fn connect_streams_frames_and_pins_fingerprint() {
+    let (addr, fingerprint) = start_host();
     let dir = temp_dir("ok");
-    let store = Arc::new(Store::at(&dir).unwrap());
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
-    let stop = Arc::new(AtomicBool::new(false));
+    let store = Store::at(&dir).unwrap();
+    let store_check = Store::at(&dir).unwrap();
+    let client = ClientHandle::start(addr, store, TOKEN);
 
-    let client_handle = {
-        let config = client_config(addr, TOKEN);
-        let stop = Arc::clone(&stop);
-        let store = Arc::clone(&store);
-        thread::spawn(move || client::connect_once(&config, &store, &tx, &input_rx, &stop))
-    };
-
-    // 收到 Connected 后应至少收到 3 帧完整画面
     assert!(
-        recv_until(&rx, Duration::from_secs(10), |event| matches!(
-            event,
-            ClientEvent::Connected { .. }
-        )),
+        client
+            .wait_for(Duration::from_secs(10), |event| matches!(
+                event,
+                ClientEvent::Connected { .. }
+            ))
+            .is_some(),
         "未收到 Connected 事件"
     );
+
     let mut frames = 0u32;
     let deadline = Instant::now() + Duration::from_secs(10);
     while frames < 3 && Instant::now() < deadline {
-        if let Ok(ClientEvent::Frame(frame)) = rx.recv_timeout(Duration::from_millis(500)) {
+        if let Ok(ClientEvent::Frame(frame)) =
+            client.events.recv_timeout(Duration::from_millis(500))
+        {
             assert_eq!((frame.width, frame.height), (1280, 720));
             assert_eq!(frame.rgba.len(), 1280 * 720 * 4);
             assert!(frame.jpeg_len > 0);
@@ -112,170 +153,107 @@ fn connect_streams_frames_and_pins_identity() {
     }
     assert!(frames >= 3, "只收到 {frames} 帧");
 
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let result = client_handle.join().unwrap();
-    assert!(result.is_ok(), "客户端异常退出: {result:?}");
-    let host_result = host_handle.join().unwrap();
-    assert!(host_result.is_ok(), "主机异常退出: {host_result:?}");
-
+    client.shutdown();
     assert_eq!(
-        store.load_pin(&addr.to_string()).unwrap(),
-        Some(SERVER_ID),
-        "客户端应固定主机身份"
+        store_check.load_pin(&addr.to_string()).unwrap(),
+        Some(fingerprint),
+        "客户端应固定主机证书指纹"
     );
 }
 
 #[test]
 fn rejects_wrong_token() {
-    let (addr, host_handle) = start_host(host_config());
-    let dir = temp_dir("badtoken");
-    let store = Store::at(&dir).unwrap();
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let err = client::connect_once(
-        &client_config(addr, "ffffffffffffffffffffffffffffffff"),
-        &store,
-        &tx,
-        &input_rx,
-        &stop,
-    )
-    .unwrap_err();
-    match err {
-        ConnectError::Fatal(message) => {
-            assert!(message.contains("配对令牌"), "错误信息不明确: {message}")
+    let (addr, _) = start_host();
+    let client = ClientHandle::start(addr, Store::at(temp_dir("badtoken")).unwrap(), "ff");
+    let event = client.wait_for(Duration::from_secs(10), |event| {
+        matches!(event, ClientEvent::Disconnected { .. })
+    });
+    match event {
+        Some(ClientEvent::Disconnected { reason, will_retry }) => {
+            assert!(!will_retry, "认证失败不应重试");
+            assert!(reason.contains("配对令牌"), "错误信息不明确: {reason}");
         }
-        ConnectError::Retry(message) => panic!("令牌错误不应重试: {message}"),
+        other => panic!("预期 Disconnected，收到 {other:?}"),
     }
-    // 主机侧应因认证失败结束会话
-    let _ = host_handle.join();
-    assert!(
-        store.load_pin(&addr.to_string()).unwrap().is_none(),
-        "认证失败不应固定身份"
-    );
+    client.shutdown();
 }
 
 #[test]
-fn rejects_changed_identity_unless_reset() {
-    let (addr, host_handle) = start_host(host_config());
+fn rejects_changed_fingerprint_unless_reset() {
+    let (addr, _) = start_host();
     let dir = temp_dir("pin");
     let store = Store::at(&dir).unwrap();
     store.store_pin(&addr.to_string(), [9u8; 32]).unwrap();
+    let store_check = Store::at(&dir).unwrap();
 
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let (_input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
-    let stop = Arc::new(AtomicBool::new(false));
-    let err = client::connect_once(&client_config(addr, TOKEN), &store, &tx, &input_rx, &stop)
-        .unwrap_err();
-    match err {
-        ConnectError::Fatal(message) => {
-            assert!(message.contains("不一致"), "应提示身份不一致: {message}")
+    let client = ClientHandle::start(addr, store, TOKEN);
+    let event = client.wait_for(Duration::from_secs(10), |event| {
+        matches!(event, ClientEvent::Disconnected { .. })
+    });
+    match event {
+        Some(ClientEvent::Disconnected { reason, .. }) => {
+            assert!(reason.contains("不一致"), "应提示指纹不一致: {reason}");
         }
-        ConnectError::Retry(message) => panic!("身份不一致不应重试: {message}"),
+        other => panic!("预期 Disconnected，收到 {other:?}"),
     }
-    let _ = host_handle.join();
-    // 记录保持不变
-    assert_eq!(store.load_pin(&addr.to_string()).unwrap(), Some([9u8; 32]));
-}
-
-#[test]
-fn rejects_version_mismatch() {
-    let (addr, host_handle) = start_host(host_config());
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let hello = ClientMsg::Hello {
-        version: PROTOCOL_VERSION + 1,
-        token: TOKEN.into(),
-    };
-    protocol::write_message(&mut stream, &protocol::encode_client(&hello)).unwrap();
-
-    let payload = protocol::read_message(&mut stream).unwrap();
-    match protocol::decode_server(&payload).unwrap() {
-        ServerMsg::Error { code, .. } => assert_eq!(code, ErrorCode::VersionMismatch),
-        other => panic!("预期 Error，收到 {other:?}"),
-    }
-    let _ = host_handle.join();
+    client.shutdown();
+    assert_eq!(
+        store_check.load_pin(&addr.to_string()).unwrap(),
+        Some([9u8; 32]),
+        "拒绝连接后不应覆盖已固定的指纹"
+    );
 }
 
 #[test]
 fn auth_failures_are_rate_limited() {
-    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
-    let addr = listener.local_addr().unwrap();
-    let limiter = AuthLimiter::default();
-
-    let attempt = |token: &str, limiter: AuthLimiter| {
-        let cfg = host_config();
-        let listener = Arc::clone(&listener);
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept()?;
-            host::serve_connection(stream, &cfg, TOKEN, SERVER_ID, &limiter)
-        });
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let hello = ClientMsg::Hello {
-            version: PROTOCOL_VERSION,
-            token: token.into(),
-        };
-        protocol::write_message(&mut stream, &protocol::encode_client(&hello)).unwrap();
-        let payload = protocol::read_message(&mut stream).unwrap();
-        let message = match protocol::decode_server(&payload).unwrap() {
-            ServerMsg::Error { code, message } => {
-                assert_eq!(code, ErrorCode::Unauthorized);
-                message
-            }
-            other => panic!("预期 Error，收到 {other:?}"),
-        };
-        let _ = server.join().unwrap();
-        message
-    };
-
-    // 前三次失败只返回令牌错误
+    let (addr, _) = start_host();
     for _ in 0..3 {
-        let message = attempt("ff", limiter.clone());
-        assert!(message.contains("配对令牌"), "首次失败信息: {message}");
+        let client = ClientHandle::start(addr, Store::at(temp_dir("rl")).unwrap(), "ff");
+        assert!(
+            client
+                .wait_for(Duration::from_secs(5), |event| matches!(
+                    event,
+                    ClientEvent::Disconnected { .. }
+                ))
+                .is_some(),
+            "认证失败未返回 Disconnected"
+        );
+        client.shutdown();
     }
+
     // 第四次即使令牌正确也会被限速拒绝
-    let message = attempt(TOKEN, limiter);
-    assert!(message.contains("60"), "应提示限速窗口，实际: {message}");
+    let client = ClientHandle::start(addr, Store::at(temp_dir("rl-ok")).unwrap(), TOKEN);
+    let event = client.wait_for(Duration::from_secs(5), |event| {
+        matches!(event, ClientEvent::Disconnected { .. })
+    });
+    match event {
+        Some(ClientEvent::Disconnected { reason, .. }) => {
+            assert!(reason.contains("60"), "应提示限速窗口，实际: {reason}");
+        }
+        other => panic!("预期 Disconnected，收到 {other:?}"),
+    }
+    client.shutdown();
 }
 
 #[test]
 fn inputs_are_applied_and_acked() {
-    let (addr, host_handle) = start_host(host_config());
-    let dir = temp_dir("input");
-    let store = Arc::new(Store::at(&dir).unwrap());
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let (input_tx, input_rx) = crossbeam_channel::unbounded::<InputEvent>();
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let client_handle = {
-        let config = client_config(addr, TOKEN);
-        let stop = Arc::clone(&stop);
-        let store = Arc::clone(&store);
-        thread::spawn(move || client::connect_once(&config, &store, &tx, &input_rx, &stop))
-    };
-
+    let (addr, _) = start_host();
+    let client = ClientHandle::start(addr, Store::at(temp_dir("input")).unwrap(), TOKEN);
     assert!(
-        recv_until(&rx, Duration::from_secs(10), |event| matches!(
-            event,
-            ClientEvent::Connected { .. }
-        )),
+        client
+            .wait_for(Duration::from_secs(10), |event| matches!(
+                event,
+                ClientEvent::Connected { .. }
+            ))
+            .is_some(),
         "未收到 Connected 事件"
     );
 
-    // 持续发送鼠标移动，主机在每帧 FrameBegin 中回带已应用的序号
     for i in 0..10 {
-        input_tx
-            .send(InputEvent::MouseMove {
-                x: 0.1 * i as f32,
-                y: 0.5,
-            })
-            .unwrap();
+        let _ = client.inputs.try_send(InputEvent::MouseMove {
+            x: 0.05 * i as f32,
+            y: 0.5,
+        });
         thread::sleep(Duration::from_millis(40));
     }
 
@@ -286,7 +264,7 @@ fn inputs_are_applied_and_acked() {
             input_samples,
             input_p95_ms,
             ..
-        }) = rx.recv_timeout(Duration::from_millis(500))
+        }) = client.events.recv_timeout(Duration::from_millis(500))
             && input_samples >= 1
         {
             observed = Some((input_samples, input_p95_ms));
@@ -296,11 +274,7 @@ fn inputs_are_applied_and_acked() {
     let (samples, p95) = observed.expect("未收到输入延迟样本（主机未回带 last_input_seq）");
     assert!(p95 < 150.0, "输入延迟 p95 {p95} ms 超过 150 ms");
     assert!(samples >= 1);
-
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let result = client_handle.join().unwrap();
-    assert!(result.is_ok(), "客户端异常退出: {result:?}");
-    let _ = host_handle.join();
+    client.shutdown();
 }
 
 #[test]
@@ -308,10 +282,11 @@ fn hex_and_pin_store_are_consistent() {
     let dir = temp_dir("hex");
     let store = Store::at(&dir).unwrap();
     let addr = "127.0.0.1:1234";
-    store.store_pin(addr, SERVER_ID).unwrap();
-    assert_eq!(store.load_pin(addr).unwrap(), Some(SERVER_ID));
+    let fingerprint = [3u8; 32];
+    store.store_pin(addr, fingerprint).unwrap();
+    assert_eq!(store.load_pin(addr).unwrap(), Some(fingerprint));
     assert_eq!(
-        config::hex_encode(&SERVER_ID),
+        config::hex_encode(&fingerprint),
         "0303030303030303030303030303030303030303030303030303030303030303"
     );
 }

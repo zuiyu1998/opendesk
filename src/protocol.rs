@@ -4,7 +4,7 @@
 //! `quinn`/`rustls`/`postcard`，M2 先用 TCP 实现同一套会话语义：
 //! - 帧格式：`u32` 小端长度 + 1 字节消息类型 + 负载；
 //! - 认证：`Hello.token`，主机常量时间比较；
-//! - 身份固定：`Welcome.server_id`（32 字节随机身份），客户端 TOFU 固定；
+//! - 身份固定：TLS 证书指纹（TOFU），见 `transport` 与 `Welcome`；
 //! - 帧：`FrameBegin` + 每条带一个 `Strip` + `FrameEnd`。
 //!
 //! 传输层被封装在 `write_message` / `read_message` 里，后续替换成 QUIC 时
@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result, bail};
 
 /// 协议版本：传输与编码方式变更时递增。v3 增加输入事件与延迟回执。
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// 默认 TCP 端口（与文档中的 QUIC 端口保持一致，便于后续切换）。
 pub const DEFAULT_PORT: u16 = 47820;
 /// 单条消息长度上限。
@@ -95,7 +95,7 @@ impl MouseButton {
 }
 
 /// 跨平台按键枚举（物理键位）。数值写入协议，新增只能追加。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Key {
     A = 1,
@@ -238,7 +238,6 @@ pub enum ServerMsg {
     Welcome {
         version: u16,
         session_id: u64,
-        server_id: [u8; 32],
         fps: u16,
         strips: u16,
         quality: u8,
@@ -513,7 +512,6 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
         ServerMsg::Welcome {
             version,
             session_id,
-            server_id,
             fps,
             strips,
             quality,
@@ -521,7 +519,6 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
             let mut w = Writer::new(SERVER_WELCOME);
             w.u16(*version)
                 .u64(*session_id)
-                .bytes(server_id)
                 .u16(*fps)
                 .u16(*strips)
                 .u8(*quality);
@@ -591,22 +588,13 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
 pub fn decode_server(data: &[u8]) -> Result<ServerMsg> {
     let mut r = Reader::new(data);
     let msg = match r.u8()? {
-        SERVER_WELCOME => {
-            let version = r.u16()?;
-            let session_id = r.u64()?;
-            let id_bytes = r.bytes(64)?;
-            let server_id: [u8; 32] = id_bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("server_id 长度必须为 32"))?;
-            ServerMsg::Welcome {
-                version,
-                session_id,
-                server_id,
-                fps: r.u16()?,
-                strips: r.u16()?,
-                quality: r.u8()?,
-            }
-        }
+        SERVER_WELCOME => ServerMsg::Welcome {
+            version: r.u16()?,
+            session_id: r.u64()?,
+            fps: r.u16()?,
+            strips: r.u16()?,
+            quality: r.u8()?,
+        },
         SERVER_FRAME_BEGIN => ServerMsg::FrameBegin {
             frame_id: r.u32()?,
             width: r.u32()?,
@@ -701,12 +689,10 @@ mod tests {
 
     #[test]
     fn server_roundtrip() {
-        let id = [7u8; 32];
         let messages = vec![
             ServerMsg::Welcome {
                 version: PROTOCOL_VERSION,
                 session_id: 42,
-                server_id: id,
                 fps: 20,
                 strips: 4,
                 quality: 70,
