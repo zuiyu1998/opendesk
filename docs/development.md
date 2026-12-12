@@ -28,11 +28,21 @@
 | `anyhow` 1 | 错误上下文 |
 | `windows-sys` 0.61 | GDI 抓屏、`StretchBlt`、DPI 感知、`BCryptGenRandom`（仅 Windows） |
 
-M2 的传输层使用标准库 `std::net::TcpStream`，**未引入** `tokio`/`quinn`/`rustls`（当前环境
-crates.io 不可达、本地缓存缺失）；协议编码手写在 `src/protocol.rs`。详见 [protocol.md](protocol.md)。
+| `tokio` 1 | QUIC/网络异步运行时 | 使用中（`rt-multi-thread`、`time`、`sync`） |
+| `quinn` 0.11 | QUIC 传输 | 使用中（`runtime-tokio`、`rustls`、`ring`） |
+| `rustls` 0.23 | TLS 1.3（ring provider） | 使用中 |
+| `rcgen` 0.14 | 生成自签证书 | 使用中 |
+| `sha2` 0.10 | 证书指纹 | 使用中 |
+| `enigo` 0.6 | 键鼠注入 | 使用中 |
 
-**离线构建**：使用 `cargo build --offline` / `cargo test --offline`；新增依赖前先确认本地缓存
-（`%USERPROFILE%\.cargo\registry`）中已有对应 crate。
+协议编码手写在 `src/protocol.rs`，传输与证书在 `src/transport.rs`，详见 [protocol.md](protocol.md)。
+
+**MSVC 构建注意**：本机 MSVC 14.40 在 cc-rs 传入 `/Z7` 时会报
+`D8050: cannot execute c1.dll: failed to get command line into debug records`。`Cargo.toml` 中
+`[profile.dev.package.ring] debug = 0` 与 `[profile.dev.build-override] debug = 0` 用于规避；
+若更换编译器或 MSVC 版本可尝试移除并验证。
+
+**离线构建**：网络可用时可直接 `cargo build`；受限环境可用 `cargo build --offline`（需本地缓存）。
 
 ## 4. 常用命令
 
@@ -130,8 +140,8 @@ cargo run --release -- connect 127.0.0.1:47820 \
 > 输入注入需要主机桌面处于**解锁**状态；锁屏/远程会话下 `SendInput` 可能被系统拒绝。
 > 目标窗口若以管理员权限运行，注入会被 UIPI 拦截（见排障）。
 
-跨机联调：Windows 防火墙首次弹窗需允许 TCP 47820；确认两端同网段。注意当前为明文 TCP，
-只在可信局域网测试。
+跨机联调：Windows 防火墙首次弹窗需允许 **UDP 47820**（QUIC），确认两端同网段；
+企业网络可能拦截 UDP，必要时用 `--port` 换端口。传输已由 TLS 1.3 保护，但仍建议只在可信局域网测试。
 
 ## 7. 构建配置
 
@@ -152,8 +162,8 @@ Bevy 在 `opt-level=0` 下明显卡顿；性能结论以 `--release` 为准。�
 
 | 层次 | 内容 | 命令 |
 | --- | --- | --- |
-| 单元测试（18 个） | 协议编解码/分帧/输入事件/按键数值、令牌与身份存储、常量时间比较、条纹编解码往返、扫描码映射、空注入器、延迟分位数、消息缓冲读取 | `cargo test --offline` |
-| 集成测试（7 个） | 真实 TCP 回环串流、令牌错误、身份变化、版本不匹配、认证限速、输入回执与延迟、pins 存储 | `cargo test --offline` |
+| 单元测试（18 个） | 协议编解码/分帧/输入事件/按键数值、令牌与指纹存储、常量时间比较、条纹编解码往返、enigo 按键映射、空注入器、延迟分位数、证书生成 | `cargo test` |
+| 集成测试（6 个） | 真实 QUIC/TLS 回环串流、令牌错误、证书指纹变化、认证限速、输入回执与延迟、pins 存储 | `cargo test` |
 | 无头验收 | `--headless` 管线 fps/耗时/丢帧 | 见第 5 节 |
 | GUI/重连/键鼠 | 手动矩阵 | 见第 6 节 |
 
@@ -178,7 +188,7 @@ M2 产物为单 exe；安装器、系统服务、签名不在 M2 范围。
 | 主机启动报端口占用 | 换 `--port`，或结束占用进程（`netstat -ano | findstr 47820`） |
 | 客户端一直 reconnecting | 主机是否监听、防火墙是否放行 TCP、地址/端口是否正确 |
 | 提示配对令牌错误 | 使用主机启动时打印的令牌，或 `%APPDATA%\opendesk\token` 内容 |
-| 提示主机身份不一致 | 主机重装/重置导致；确认后 `--reset-pin` |
+| 提示证书指纹不一致 | 主机重装/重置或证书轮换；确认后 `--reset-pin` |
 | 键鼠在主机无反应 | 主机桌面是否解锁；目标窗口是否以管理员运行（UIPI）；F3 看 input 样本数是否增长 |
 | 输入延迟偏高 | 看 F3 的 p95；确认客户端未最小化（后台时事件减少）、网络 RTT 正常 |
 | 预览窗口黑屏、无统计文字 | 叠加层必须 ASCII（默认字体无 CJK）；抓屏问题先用 `--test-pattern` 区分 |

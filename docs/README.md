@@ -7,16 +7,17 @@
 - 定位：Rust + Bevy 实现的局域网远程桌面操作工具。
 - 语言 / 工具链：Rust 1.97.1（`rust-toolchain.toml` 固定），`edition 2024`。
 - 客户端 UI/渲染：Bevy 0.20.1（最小特性集），见 [architecture.md](architecture.md#4-依赖选型)。
-- 当前状态：**M3 已完成**——GDI 捕获 → 条纹并行 JPEG → TCP 会话（认证、TOFU、自动重连）
-  → 客户端解码显示 + 键鼠输入转发与延迟统计；M4 发布加固与 QUIC/TLS 尚未完成。
+- 传输：QUIC（quinn）+ TLS 1.3（rustls/ring），自签证书 + SHA-256 指纹 TOFU。
+- 当前状态：**M2/M3 已完成**——GDI 捕获 → 条纹并行 JPEG → QUIC/TLS 会话（认证、指纹固定、自动重连）
+  → 客户端解码显示 + enigo 键鼠转发与延迟统计；M4（配置/日志/打包/压测）待做。
 
 ## 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
 | [mvp.md](mvp.md) | MVP 范围、SLO（含 M1–M3 实测）、用户流程、验收标准、里程碑、风险与开放问题 |
-| [protocol.md](protocol.md) | 线路协议 v3：TCP 分帧、认证与 TOFU、消息定义、条纹帧、输入事件与延迟回执、安全模型 |
-| [architecture.md](architecture.md) | 组件职责、依赖选型、线程模型、Bevy 集成、目录结构与实现状态、数据文件 |
+| [protocol.md](protocol.md) | 线路协议 v4：QUIC/TLS、认证与指纹固定、消息定义、条纹帧、输入事件与延迟回执、安全模型 |
+| [architecture.md](architecture.md) | 组件职责、依赖选型、线程/任务模型、Bevy 集成、目录结构与实现状态、数据文件 |
 | [development.md](development.md) | 环境要求、命令、M1–M3 验收步骤、测试策略、打包与排障 |
 | [contributing.md](contributing.md) | 分支与提交规范、评审清单、文档同步规则 |
 | [changelog.md](changelog.md) | 版本变更记录 |

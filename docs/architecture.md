@@ -1,6 +1,6 @@
 # 架构（MVP）
 
-> 状态：M1（本机画面回环）、M2（TCP 会话层）与 M3（键鼠输入转发）已实现；M4 发布加固待做。
+> 状态：M1（本机画面回环）、M2（QUIC/TLS 会话层，v4）与 M3（键鼠输入转发）已实现；M4 发布加固待做。
 > 范围与验收见 [mvp.md](mvp.md)；线路细节见 [protocol.md](protocol.md)。
 
 ## 1. 总体结构
@@ -12,7 +12,7 @@ flowchart LR
         ENC --> FRM["协议分帧<br/>u32 长度 + 类型"]
         INJ["输入注入<br/>SendInput"]
     end
-    TR["TCP 会话<br/>认证 + TOFU + 帧传输"]
+    TR["QUIC + TLS 1.3<br/>指纹 TOFU + 帧传输"]
     subgraph C["客户端 opendesk connect"]
         DE["解帧"] --> DEC["条纹解码 + 拼合"]
         DEC --> TEX["Bevy Image 纹理"]
@@ -26,8 +26,8 @@ flowchart LR
     TR --> INJ
 ```
 
-> 设计稿原规划 QUIC + TLS；因当前环境无法获取 `quinn`/`rustls`，M2 用 TCP + 手写协议落地，
-> 消息语义保持一致，替换点见 [protocol.md](protocol.md#10-扩展与替换计划)。
+> 传输层为 QUIC + TLS 1.3（`quinn`/`rustls`/`rcgen`），自签证书按 SHA-256 指纹 TOFU 固定；
+> 消息语义与协议 v3 一致，版本升至 v4，详见 [protocol.md](protocol.md)。
 
 ## 2. 进程形态
 
@@ -46,13 +46,13 @@ flowchart LR
 | `decode` | 逐条解码并按 `y` 拼合整帧 RGBA | M1 完成 |
 | `pipeline` | 本机回环三线程管线、有界通道、`--headless` 验收 | M1 完成 |
 | `protocol` | 消息枚举、长度前缀分帧、手写小端编解码、版本与错误码 | M2 完成 |
-| `config` | 令牌/主机身份生成与持久化、客户端指纹（pins）、十六进制、随机数、常量时间比较 | M2 完成 |
-| `host` | 监听、认证与限速、欢迎握手、采集/编码/发送、Ping/Pong、Stats | M2 完成 |
-| `client` | 连接、TOFU 校验、接收与解码、心跳、自动重连 | M2 完成 |
+| `config` | 令牌生成与持久化、客户端指纹（pins）、随机数、十六进制、常量时间比较 | M2 完成 |
+| `host` | QUIC 监听、认证与限速、采集/编码/发送、Ping/Pong、输入应用、Stats | M2/M3 完成 |
+| `client` | QUIC 连接、证书指纹 TOFU、接收与解码、输入上行、心跳、自动重连 | M2/M3 完成 |
 | `app` | 两种模式（本机/远程）的 Bevy 窗口：纹理、缩放、F3/F11/F12/R、状态栏 | M1/M2 完成 |
-| `inject` | Windows `SendInput` 键鼠注入、扫描码映射、按键状态跟踪与释放 | M3 完成 |
+| `inject` | `enigo` 键鼠注入、按键状态跟踪与释放 | M3 完成（enigo 0.6） |
 | `app`（输入） | Bevy 键鼠采集、坐标映射、失焦释放、F12/R | M3 完成 |
-| `host::inject`（旧规划） | `enigo` 输入注入 | 由 `inject` 模块取代 |
+
 | `protocol::input` | 输入消息、`last_input_seq` 回执 | M3 待实现 |
 | `config`（TOML） | 配置文件与环境变量覆盖 | M4 待实现 |
 
@@ -65,9 +65,13 @@ flowchart LR
 | `crossbeam-channel` 0.5 | 线程间有界通道 | 使用中 |
 | `anyhow` 1 | 错误上下文 | 使用中 |
 | `windows-sys` 0.61 | GDI 抓屏、`StretchBlt`、DPI 感知、`BCryptGenRandom` | 使用中（仅 Windows） |
-| `tokio` / `quinn` / `rustls` / `rcgen` | QUIC + TLS 传输 | **未引入**：当前环境 crates.io 不可达、缓存缺失；替换计划见 [protocol.md](protocol.md#10-扩展与替换计划) |
-| `serde` / `postcard` | 消息序列化 | **未引入**：协议编码手写，见 `src/protocol.rs` |
-| `enigo` | 键鼠注入 | M3 引入（同样受依赖可得性约束） |
+| `tokio` 1 | 异步运行时（QUIC、网络任务、定时器） | 使用中（`rt-multi-thread`、`time`、`sync`） |
+| `quinn` 0.11 | QUIC 传输 | 使用中（`runtime-tokio`、`rustls`、`ring`） |
+| `rustls` 0.23 | TLS 1.3 | 使用中（`ring` provider，关闭默认 aws-lc-rs） |
+| `rcgen` 0.14 | 生成自签 ECDSA P-256 证书 | 使用中 |
+| `sha2` 0.10 | 证书 SHA-256 指纹 | 使用中 |
+| `enigo` 0.6 | 键鼠注入 | 使用中（Windows 后端） |
+| `serde` / `postcard` | 消息序列化 | 未引入：协议编码手写，见 `src/protocol.rs` |
 | `clap` | 命令行 | 未引入：M1/M2 用 `std::env::args` 手写解析 |
 | `toml` | 配置文件 | M4 引入 |
 | `tracing` | 结构化日志 | M4 引入；当前用 `println!`/`eprintln!` |
@@ -76,24 +80,29 @@ flowchart LR
 
 ## 5. 线程模型
 
-### 5.1 主机（M2）
+### 5.1 主机（M2/M3）
 
 ```text
-主线程
- └─ accept 循环（串行；一次只服务一个客户端）
-     └─ serve_connection
-         ├─ 握手：Hello → 校验版本/令牌（失败按 IP 限速）→ Welcome
-         ├─ 读线程：Ping → Pong、Bye → 结束；读超时 1 s 轮询 stop
-         ├─ 捕获线程：GDI/合成画面 → 有界通道(1)
-         ├─ 编码线程：条纹并行 JPEG → 有界通道(2)
-         └─ 发送循环（主线程）：FrameBegin + Strip×N + FrameEnd，每秒 Stats
-```
+tokio 运行时（2 个 worker）
+ ├─ accept 循环（QUIC Endpoint，串行；一次只服务一个客户端）
+ │   └─ 每个连接一个 task：serve_connection
+ │       ├─ 握手：accept_bi → Hello → 校验版本/令牌（失败按 IP 限速）→ Welcome
+ │       ├─ 读 task：Ping → Pong、Input → enigo 注入、Bye → 结束
+ │       ├─ 采集线程（std::thread）：GDI/合成画面 → 有界通道(1)
+ │       ├─ 编码线程（std::thread）：条纹并行 JPEG → tokio mpsc(2)
+ │       └─ 写 task：FrameBegin + Strip×N + FrameEnd、Stats、Pong
+ ```
+ 
+ - 采集/编码保持标准线程（GDI 与 JPEG 是阻塞操作），通过 tokio mpsc 交给写 task。
+ - 写 task 用 `select!` 同时处理帧、控制消息（Pong）与每秒 Stats；读 task 结束后通知写 task 退出。
+ - 输入注入在读 task 中调用 enigo（同步、耗时极短）；会话结束时释放所有按键。
+ - 认证失败限速：同一 IP 60 s 内失败 3 次后拒绝 60 s。
 
 - 写操作由 `Arc<Mutex<TcpStream>>` 串行化：发送循环持锁写整帧，读线程短暂持锁回 Pong。
 - 有界通道满时丢弃旧帧并计数；采集或发送失败会置 `stop`，各线程退出，会话结束。
 - 认证失败限速：同一 IP 60 s 内失败 3 次后拒绝 60 s。
 
-### 5.2 客户端（M2）
+### 5.2 客户端（M2/M3）
 
 ```text
 Bevy 主线程（ECS）
@@ -101,18 +110,18 @@ Bevy 主线程（ECS）
  ├─ fit_video / update_overlay / shortcuts
  └─ handle_client_shortcuts：F12 置 stop；R 重新拉起会话线程
 
-客户端线程（std::thread）
- ├─ 连接（5 s 超时）→ Hello → Welcome → TOFU 校验
- ├─ 接收循环：FrameBegin/Strip/FrameEnd → 解码 → 事件通道（容量 32）
- ├─ 输入上行：每轮从输入通道取事件，写入 Input{seq, event}
- ├─ 每 5 s Ping、每 500 ms 计算 fps/带宽/输入延迟并上报
+客户端线程（std::thread，内部 current-thread tokio 运行时）
+ ├─ QUIC 连接（5 s 超时）→ 证书指纹 TOFU 校验 → Hello → Welcome
+ ├─ 读 task：FrameBegin/Strip/FrameEnd → 解码 → 事件通道（容量 32）
+ ├─ 主循环 select!：收帧、输入通道（容量 256）、每 5 s Ping、每 500 ms 统计
+ ├─ 输入上行：写入 Input{seq, event}，与帧回执对账计算 p50/p95
  └─ 断开后退避重连：1/2/4/8/10 s，最多 5 次
 ```
 
-- 客户端线程与 Bevy 通过 `crossbeam-channel` 通信；UI 满时丢弃帧，保证低延迟。
-- 读侧使用带缓冲的读取器（20 ms 轮询），读超时不会打断消息边界，输入上行延迟约 20 ms。
-- 输入延迟：主机在读线程应用输入并记录 `last_input_seq`，客户端收到帧后对账，F3 显示 p50/p95。
-- 认证/版本/身份类错误为致命错误，不重试；网络错误可重试。
+- 客户端线程与 Bevy 通过 `crossbeam-channel`（事件）与 `tokio::sync::mpsc`（输入）通信；
+  UI 满时丢弃帧，保证低延迟。
+- 输入延迟：主机在读 task 中应用输入并记录 `last_input_seq`，客户端收到帧后对账，F3 显示 p50/p95。
+- 认证/版本/指纹类错误为致命错误，不重试；网络错误可重试。
 - 停止标志用 `AtomicBool`，F12 可在退避睡眠中及时打断，并在断开前发送 `ReleaseAll`。
 
 ### 5.3 通道与背压
@@ -122,6 +131,7 @@ Bevy 主线程（ECS）
 | 捕获 → 编码（主机） | 1 | 丢弃旧帧 |
 | 编码 → 发送（主机） | 2 | 丢弃旧帧并计数 |
 | 客户端事件（帧/状态） | 32 | 丢弃该帧（`try_send`） |
+| 客户端输入（Bevy → 会话） | 256 | 丢弃事件（`try_send`） |
 | 本机回环：解码 → Bevy | 1 | 丢弃新帧 |
 
 ## 6. Bevy 集成
@@ -163,10 +173,10 @@ Bevy 主线程（ECS）
 | `src/config.rs` | 令牌/身份/pins、随机数、十六进制 | M2 |
 | `src/host.rs` | 主机监听、认证、串流、输入应用 | M2/M3 |
 | `src/client.rs` | 客户端连接、TOFU、接收、输入上行、重连 | M2/M3 |
-| `src/inject.rs` | `SendInput` 注入、扫描码映射、按键释放 | M3 |
+| `src/inject.rs` | `enigo` 注入与按键释放 | M3 |
 | `src/app.rs` | Bevy 窗口（本机 + 远程两种模式、输入采集） | M1–M3 |
-| `tests/m2_session.rs` | 会话层集成测试（7 个） | M2/M3 |
-| `src/input.rs` | 输入采集与协议消息 | M3 待实现 |
+| `tests/m2_session.rs` | 会话层集成测试（6 个，QUIC 回环） | M2/M3 |
+| `src/transport.rs` | QUIC/TLS 配置、证书与指纹、消息分帧 | M2/M3 |
 | `src/inject.rs` | 主机输入注入 | M3 待实现 |
 
 ## 8. 配置与数据文件
@@ -176,8 +186,8 @@ Bevy 主线程（ECS）
 | 文件 | 内容 |
 | --- | --- |
 | `token` | 主机配对令牌（64 位十六进制） |
-| `server_id` | 主机身份（64 位十六进制） |
-| `pins` | 客户端按地址固定的主机身份，每行 `addr id` |
+| `cert.der` / `key.der` | 主机自签证书与私钥（DER） |
+| `pins` | 客户端按地址固定的证书指纹，每行 `addr fingerprint` |
 
 M1/M2 的运行参数全部走命令行：
 
@@ -199,21 +209,20 @@ TOML 配置文件、环境变量覆盖与日志文件在 M4 引入。
 
 ## 10. 可测试性
 
-- 18 个单元测试：协议编解码/分帧/输入事件/按键数值、令牌/身份/pins、常量时间比较、条纹编解码往返、
-  扫描码映射、空注入器、延迟分位数、消息缓冲读取等。
-- 7 个集成测试（`tests/m2_session.rs`，真实 TCP 回环）：完整串流出帧、令牌错误、身份变化拒绝、
-  版本不匹配、认证失败限速、输入回执与延迟、pins 存储。集成测试用 `inject=false`，不会影响真实桌面。
+- 18 个单元测试：协议编解码/分帧/输入事件/按键数值、令牌与指纹存储、常量时间比较、条纹编解码往返、
+  enigo 按键映射、空注入器、延迟分位数、证书生成等。
+- 6 个集成测试（`tests/m2_session.rs`，真实 QUIC/TLS 回环）：完整串流出帧、令牌错误、证书指纹变化拒绝、
+  认证失败限速、输入回执与延迟、指纹存储。集成测试用 `inject=false`，不会影响真实桌面。
 - `--headless` 是本机管线的无 GUI 验收入口（fps < 18 时退出码 2）。
 - GUI、真机键鼠精度与重连以手动验证为准（见 [development.md](development.md)）。
 
 ## 11. 已知限制
 
-1. **明文 TCP**：无 TLS，令牌、画面与输入事件在局域网中可被嗅探；仅适用于可信网络。
-2. **TOFU 无密码学绑定**：身份固定只能发现变化，不能阻止主动 MITM。
-3. 单客户端串行服务：第二个连接会排队等待，而非返回 `Busy`。
+1. **首次连接 TOFU 弱点**：自签证书指纹固定只能发现后续变化，首次连接仍可能被主动 MITM 替换。
+2. 单客户端串行服务：第二个连接会排队等待，而非返回 `Busy`。
+3. QUIC 走 UDP：企业网络/防火墙可能拦截 47820 端口，需要放行 UDP 或用 `--port` 调整。
 4. 仅主显示器；GDI 抓屏在 2400×1500/125% 面板上约 48 ms，接近 20 fps 预算。
 5. 一帧由 4 条独立 JPEG 组成，条纹边界有轻微质量差异。
 6. 输入注入受 UIPI 限制：无法操作以管理员权限运行的窗口；系统级快捷键（`Win`、`Alt+Tab`）不保证转发。
-7. 非美式键盘布局的字符级输入不保证正确（按物理扫描码注入）。
-8. M3 的协议与延迟已由自动化测试覆盖，但真机点击精度、逐键输入与组合键尚未人工验收。
-9. Bevy UI 文本仅支持 ASCII（默认字体无 CJK）。
+7. 非美式键盘布局的字符级输入不保证正确（enigo 按物理键位注入）。
+8. Bevy UI 文本仅支持 ASCII（默认字体无 CJK）。

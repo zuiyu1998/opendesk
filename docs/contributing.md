@@ -53,7 +53,7 @@
 - [ ] 协议/认证/重连改动是否跑过 `cargo test --offline`（含 `tests/m2_session.rs`）？
 - [ ] 是否避免把配对令牌、主机身份或 pins 写进日志/错误信息？
 - [ ] Bevy UI 文本是否保持 ASCII（默认字体无 CJK，中文会显示为方块）？
-- [ ] 新增依赖是否能在 `cargo build --offline` 下解析（本机 crates.io 访问受限）？
+- [ ] 新增依赖是否必要？是否在 `Cargo.toml` 与 `architecture.md` 同步（并确认 MSVC 下 ring/cc 可编译）？
 - [ ] 错误路径是否可恢复：客户端不 panic、主机不断服？
 - [ ] 新增依赖是否必要？是否已在文档中记录用途与版本？
 - [ ] 是否补了可自动化的测试（协议/映射/换算优先）？
