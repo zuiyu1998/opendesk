@@ -1,0 +1,27 @@
+# opendesk 配置示例
+# 位置: %APPDATA%\opendesk\config.toml（可用环境变量 OPENDESK_HOME 覆盖目录）
+# 命令行参数优先于本文件。
+
+[host]
+# 监听地址与端口（QUIC/UDP）
+bind = "0.0.0.0"
+port = 47820
+# 显示器序号（当前仅支持 0）
+display = 0
+# 目标帧率、输出最大宽度、JPEG 质量、条纹并行数
+fps = 20.0
+max_width = 1920
+jpeg_quality = 70
+strips = 4
+
+[client]
+# 未在命令行指定地址时使用
+last_host = "192.168.1.20:47820"
+# 可选：默认配对令牌（也可用 --token 覆盖）
+token = ""
+
+[log]
+# 日志级别: trace / debug / info / warn / error
+level = "info"
+# 日志目录；留空表示 <数据目录>/logs
+dir = ""

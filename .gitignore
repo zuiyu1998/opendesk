@@ -1,5 +1,8 @@
 /target
 # 输入法/第三方工具可能在项目根目录落下调试日志
 /debug.log
-# 本地运行数据（令牌、主机身份、指纹）
+# 本地运行数据（令牌、证书、pins、日志）
 /.opendesk
+/.opendesk-soak
+# 打包产物
+/dist

@@ -43,6 +43,14 @@ fn host_config() -> HostConfig {
 
 /// 启动一个 QUIC 主机，返回监听地址与证书指纹。
 fn start_host() -> (SocketAddr, [u8; 32]) {
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .try_init();
+    });
     transport::install_crypto_provider();
     let cert_dir = temp_dir("cert");
     let cert = transport::load_or_create_cert(&cert_dir).unwrap();
@@ -275,6 +283,40 @@ fn inputs_are_applied_and_acked() {
     assert!(p95 < 150.0, "输入延迟 p95 {p95} ms 超过 150 ms");
     assert!(samples >= 1);
     client.shutdown();
+}
+
+#[test]
+fn second_client_gets_busy() {
+    let (addr, _) = start_host();
+    let first = ClientHandle::start(addr, Store::at(temp_dir("busy1")).unwrap(), TOKEN);
+    assert!(
+        first
+            .wait_for(Duration::from_secs(10), |event| matches!(
+                event,
+                ClientEvent::Connected { .. }
+            ))
+            .is_some(),
+        "第一个客户端未连接成功"
+    );
+    // 让第一个会话进入串流（收到至少一帧）
+    let _ = first.events.recv_timeout(Duration::from_secs(5));
+
+    let second = ClientHandle::start(addr, Store::at(temp_dir("busy2")).unwrap(), TOKEN);
+    let event = second.wait_for(Duration::from_secs(10), |event| {
+        matches!(event, ClientEvent::Disconnected { .. })
+    });
+    match event {
+        Some(ClientEvent::Disconnected { reason, will_retry }) => {
+            assert!(!will_retry, "Busy 不应触发重试");
+            assert!(
+                reason.contains("Busy") || reason.contains("会话"),
+                "应返回 Busy，实际: {reason}"
+            );
+        }
+        other => panic!("预期 Disconnected(Busy)，收到 {other:?}"),
+    }
+    second.shutdown();
+    first.shutdown();
 }
 
 #[test]

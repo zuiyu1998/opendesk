@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::sync::Notify;
+use tracing::{info, warn};
 
 use crate::capture::{self, Frame, FrameSource, SourceKind};
 use crate::config::{self, Store, constant_time_eq, hex_encode};
@@ -142,6 +143,7 @@ pub async fn accept_loop(
     token: String,
     limiter: AuthLimiter,
 ) -> Result<()> {
+    let active = Arc::new(AtomicBool::new(false));
     loop {
         let Some(incoming) = endpoint.accept().await else {
             break;
@@ -154,18 +156,28 @@ pub async fn accept_loop(
             }
         };
         let peer = conn.remote_address();
-        println!("[host] 客户端连接: {peer}");
+        info!(peer = %peer, "客户端连接");
         let config = config.clone();
         let token = token.clone();
         let limiter = limiter.clone();
+        let active = Arc::clone(&active);
         tokio::spawn(async move {
-            match serve_connection(conn, config, token, limiter).await {
-                Ok(()) => println!("[host] 会话结束: {peer}"),
-                Err(err) => eprintln!("[host] 会话异常结束: {err:#}"),
+            match serve_connection(conn, config, token, limiter, active).await {
+                Ok(()) => info!(peer = %peer, "会话结束"),
+                Err(err) => warn!(peer = %peer, error = %err, "会话异常结束"),
             }
         });
     }
     Ok(())
+}
+
+/// 活动会话标记：Drop 时释放，保证异常路径也能复位。
+struct ActiveSession(Arc<AtomicBool>);
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 async fn serve_connection(
@@ -173,6 +185,7 @@ async fn serve_connection(
     config: HostConfig,
     token: String,
     limiter: AuthLimiter,
+    active: Arc<AtomicBool>,
 ) -> Result<()> {
     let peer_ip = conn.remote_address().ip();
     let (mut send, mut recv) = conn.accept_bi().await.context("等待客户端双向流失败")?;
@@ -203,7 +216,9 @@ async fn serve_connection(
     }
 
     if limiter.blocked(peer_ip) {
-        let _ = send_error(
+        warn!(peer = %peer_ip, "认证失败次数过多，暂时拒绝");
+        reject(
+            &conn,
             &mut send,
             ErrorCode::Unauthorized,
             "认证失败次数过多，请 60 秒后再试",
@@ -214,10 +229,21 @@ async fn serve_connection(
 
     if config.require_auth && !constant_time_eq(client_token.as_bytes(), token.as_bytes()) {
         limiter.record_failure(peer_ip);
+        warn!(peer = %peer_ip, "认证失败：配对令牌错误");
         reject(&conn, &mut send, ErrorCode::Unauthorized, "配对令牌错误").await;
         bail!("认证失败");
     }
     limiter.record_success(peer_ip);
+
+    // ---- 单会话限制（AC-14）：已认证但主机忙时返回 Busy ----
+    let _session = match active.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => ActiveSession(Arc::clone(&active)),
+        Err(_) => {
+            warn!(peer = %peer_ip, "已有活动会话，拒绝新连接");
+            reject(&conn, &mut send, ErrorCode::Busy, "主机已有活动会话").await;
+            bail!("主机已有活动会话");
+        }
+    };
 
     let session_id = u64::from_le_bytes(
         config::random_bytes(8)
@@ -234,6 +260,7 @@ async fn serve_connection(
     transport::write_message(&mut send, &encode_server(&welcome))
         .await
         .context("发送 Welcome 失败")?;
+    info!(session_id, peer = %peer_ip, "会话开始：认证通过");
 
     // ---- 采集 / 编码 ----
     let stop = Arc::new(AtomicBool::new(false));
@@ -307,9 +334,12 @@ async fn serve_connection(
     reader.abort();
     let _ = send.finish();
     conn.close(0u32.into(), b"session ended");
-    println!(
-        "[host] 会话结束（{close_reason}）：发送 {sent_frames} 帧，丢弃 {} 帧",
-        stats.dropped()
+    info!(
+        session_id,
+        reason = close_reason,
+        frames = sent_frames,
+        dropped = stats.dropped(),
+        "会话结束"
     );
     Ok(())
 }

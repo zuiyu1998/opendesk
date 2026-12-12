@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use crossbeam_channel::{Sender as EventSender, TrySendError};
 use quinn::Connection;
 use tokio::sync::mpsc::Receiver as InputReceiver;
+use tracing::{error, info, warn};
 
 use crate::config::{Store, hex_encode};
 use crate::decode::{self, DecodedFrame};
@@ -161,6 +163,7 @@ async fn run_loop(
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        info!(attempt, "尝试连接");
         let _ = events.send(ClientEvent::Connecting { attempt });
 
         match connect_once(&config, &store, &events, &mut inputs, &stop).await {
@@ -172,6 +175,7 @@ async fn run_loop(
                 return;
             }
             Err(ConnectError::Fatal(reason)) => {
+                error!(error = %reason, "连接失败（致命）");
                 let _ = events.send(ClientEvent::Disconnected {
                     reason,
                     will_retry: false,
@@ -180,6 +184,7 @@ async fn run_loop(
             }
             Err(ConnectError::Retry(reason)) => {
                 let will_retry = attempt < MAX_ATTEMPTS && !stop.load(Ordering::Relaxed);
+                warn!(error = %reason, will_retry, "连接中断");
                 let _ = events.send(ClientEvent::Disconnected { reason, will_retry });
                 if !will_retry {
                     return;
@@ -298,6 +303,12 @@ async fn connect_once(
         other => return Err(fatal(format!("握手阶段收到意外消息: {other:?}"))),
     };
 
+    info!(
+        session_id,
+        fingerprint = %hex_encode(&fingerprint),
+        peer = %config.addr,
+        "会话已连接"
+    );
     let _ = events.send(ClientEvent::Connected {
         fingerprint,
         session_id,
@@ -523,6 +534,153 @@ fn percentiles(samples: &VecDeque<f32>) -> (f32, f32) {
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let index = |p: f32| -> usize { (((sorted.len() - 1) as f32) * p).round() as usize };
     (sorted[index(0.5)], sorted[index(0.95)])
+}
+
+/// 进程工作集（KB），用于压测统计。
+pub fn rss_kb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: 结构体清零后传入其自身大小；调用只写入该结构。
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: 当前进程句柄有效，counters 指针与大小正确。
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        if ok != 0 {
+            Some(counters.WorkingSetSize as u64 / 1024)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let text = std::fs::read_to_string("/proc/self/status").ok()?;
+        text.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    }
+}
+
+/// 取 `[lo, hi]` 时间窗口内 RSS 的中位数（MB）。
+fn rss_median(samples: &[(f32, u64)], lo: f32, hi: f32) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let end = samples.last()?.0;
+    let mut values: Vec<f64> = samples
+        .iter()
+        .filter(|(t, _)| *t >= end * lo && *t <= end * hi)
+        .map(|(_, kb)| *kb as f64 / 1024.0)
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(values[values.len() / 2])
+}
+
+fn rss_drift(samples: &[(f32, u64)]) -> Option<(f64, f64, f64)> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let min = samples.iter().map(|(_, kb)| *kb).min()? as f64 / 1024.0;
+    let max = samples.iter().map(|(_, kb)| *kb).max()? as f64 / 1024.0;
+    Some((min, max, (max - min) / min.max(1.0) * 100.0))
+}
+
+/// 无 GUI 压测：连接后运行指定秒数，统计帧率、RTT、输入延迟与内存漂移。
+pub fn run_headless(config: ClientConfig, seconds: f32) -> anyhow::Result<()> {
+    let store = Store::default_store().context("初始化数据目录失败")?;
+    let data_dir = store.dir().to_path_buf();
+    let (event_tx, event_rx) = crossbeam_channel::bounded(64);
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_with_store(config, store, event_tx, input_rx, Arc::clone(&stop));
+    let _input_tx = input_tx;
+
+    let started = Instant::now();
+    let mut frames = 0u64;
+    let mut last_stats: Option<(f32, f32)> = None;
+    let mut rss_samples: Vec<(f32, u64)> = Vec::new();
+    let mut next_sample = Instant::now();
+    let mut disconnects = 0u32;
+
+    while started.elapsed().as_secs_f32() < seconds {
+        match event_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(ClientEvent::Frame(_)) => frames += 1,
+            Ok(ClientEvent::Stats {
+                rtt_ms,
+                input_p95_ms,
+                ..
+            }) => last_stats = Some((rtt_ms, input_p95_ms)),
+            Ok(ClientEvent::Disconnected { reason, .. }) => {
+                disconnects += 1;
+                warn!(error = %reason, "压测期间连接中断");
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        if Instant::now() >= next_sample {
+            if let Some(kb) = rss_kb() {
+                rss_samples.push((started.elapsed().as_secs_f32(), kb));
+            }
+            next_sample = Instant::now() + Duration::from_secs(5);
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    if frames == 0 {
+        anyhow::bail!("压测期间没有收到帧");
+    }
+    let elapsed = started.elapsed().as_secs_f32();
+    let (rtt_ms, p95) = last_stats.unwrap_or((0.0, 0.0));
+    // 保存原始采样，便于复核
+    let mut csv = String::from("seconds,rss_kb\n");
+    for (t, kb) in &rss_samples {
+        csv.push_str(&format!("{t:.1},{kb}\n"));
+    }
+    let csv_path = data_dir.join("client-rss.csv");
+    let _ = std::fs::write(&csv_path, csv);
+
+    let total = rss_drift(&rss_samples);
+    let early = rss_median(&rss_samples, 0.10, 0.35);
+    let late = rss_median(&rss_samples, 0.65, 1.00);
+    let window_drift = match (early, late) {
+        (Some(a), Some(b)) if a > 0.0 => Some((a, b, (b - a) / a * 100.0)),
+        _ => None,
+    };
+    let fmt = |value: Option<(f64, f64, f64)>| match value {
+        Some((min, max, drift)) => format!("{min:.1}–{max:.1} MB（漂移 {drift:.1}%）"),
+        None => "采样不足".to_string(),
+    };
+    println!(
+        "压测完成: {elapsed:.1}s，{frames} 帧（{:.1} fps），rtt {rtt_ms:.1} ms，输入 p95 {p95:.1} ms，断线 {disconnects} 次",
+        frames as f32 / elapsed,
+    );
+    println!("客户端 RSS（全程 min–max）: {}", fmt(total));
+    match window_drift {
+        Some((a, b, drift)) => {
+            println!("客户端 RSS（前段/后段中位数）: {a:.1} / {b:.1} MB，漂移 {drift:.1}%");
+            if drift < 10.0 {
+                println!("AC-12 客户端内存漂移: 通过 (<10%)");
+            } else {
+                println!("AC-12 客户端内存漂移: 超出 10%");
+            }
+        }
+        None => println!("客户端 RSS 窗口采样不足"),
+    }
+    println!("客户端 RSS 采样: {}", csv_path.display());
+    Ok(())
 }
 
 #[cfg(test)]

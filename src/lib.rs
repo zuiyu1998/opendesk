@@ -11,6 +11,7 @@ pub mod decode;
 pub mod encode;
 pub mod host;
 pub mod inject;
+pub mod logging;
 pub mod pipeline;
 pub mod protocol;
 pub mod transport;

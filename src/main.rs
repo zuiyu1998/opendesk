@@ -2,34 +2,41 @@
 //!
 //! 用法：
 //! ```text
-//! opendesk host [--bind 0.0.0.0] [--port 47820] [--test-pattern] [--display N]
-//!               [--fps N] [--max-width N] [--quality N] [--strips N]
-//!               [--token HEX] [--no-auth]
-//! opendesk connect <HOST:PORT> [--token HEX] [--reset-pin]
+//! opendesk host [--bind ADDR] [--port N] [--test-pattern] ...
+//! opendesk connect <HOST:PORT> [--token HEX] [--reset-pin] [--headless SECS]
 //! opendesk [--test-pattern] ... [--headless SECS]     # M1 本机回环
 //! ```
 
 use anyhow::{Context, Result, bail};
-use opendesk::{ClientConfig, PipelineConfig, SourceKind, app, capture, host, pipeline};
+use opendesk::config::{Config, Store};
+use opendesk::{
+    ClientConfig, PipelineConfig, SourceKind, app, capture, client, host, logging, pipeline,
+};
 
 fn main() -> Result<()> {
     capture::init_process_dpi_awareness();
 
+    let store = Store::default_store()?;
+    let (config, config_path) = Config::load(&store)?;
+    let log_dir = config.log_dir(&store);
+    let _guard = logging::init(&config.log.level, &log_dir)?;
+    tracing::info!(config = %config_path.display(), log_dir = %log_dir.display(), "配置已加载");
+
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("host") => run_host(args),
-        Some("connect") => run_connect(args),
+        Some("host") => run_host(args, &config),
+        Some("connect") => run_connect(args, &config),
         Some("-h" | "--help") => {
             print_help();
             Ok(())
         }
         Some(flag) if flag.starts_with("--") => {
-            let config = parse_local(flag.to_string(), args)?;
+            let config = parse_local(flag.to_string(), args, &config)?;
             run_local(config)
         }
         Some(other) => bail!("未知子命令 {other}；使用 --help 查看用法"),
         None => {
-            let config = parse_local(String::new(), args)?;
+            let config = parse_local(String::new(), args, &config)?;
             run_local(config)
         }
     }
@@ -60,24 +67,38 @@ fn run_local(args: LocalArgs) -> Result<()> {
     app::run_local(args.kind, args.pipeline)
 }
 
-fn run_host(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let mut config = host::HostConfig::default();
-    let mut token = None;
+fn run_host(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
+    let mut host_config = host::HostConfig {
+        bind: config.host.bind.clone(),
+        port: config.host.port,
+        source: SourceKind::Display(config.host.display),
+        pipeline: PipelineConfig {
+            fps: config.host.fps,
+            max_width: config.host.max_width,
+            jpeg_quality: config.host.jpeg_quality,
+            strips: config.host.strips,
+        },
+        require_auth: true,
+        inject: true,
+        token: None,
+    };
     let mut no_auth = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--bind" => config.bind = next_value(&mut args, "--bind")?,
-            "--port" => config.port = parse_value(&mut args, "--port")?,
+            "--bind" => host_config.bind = next_value(&mut args, "--bind")?,
+            "--port" => host_config.port = parse_value(&mut args, "--port")?,
             "--display" => {
-                config.source = SourceKind::Display(parse_value(&mut args, "--display")?)
+                host_config.source = SourceKind::Display(parse_value(&mut args, "--display")?)
             }
-            "--test-pattern" => config.source = SourceKind::TestPattern,
-            "--fps" => config.pipeline.fps = parse_value(&mut args, "--fps")?,
-            "--max-width" => config.pipeline.max_width = parse_value(&mut args, "--max-width")?,
-            "--quality" => config.pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
-            "--strips" => config.pipeline.strips = parse_value(&mut args, "--strips")?,
-            "--token" => token = Some(next_value(&mut args, "--token")?),
+            "--test-pattern" => host_config.source = SourceKind::TestPattern,
+            "--fps" => host_config.pipeline.fps = parse_value(&mut args, "--fps")?,
+            "--max-width" => {
+                host_config.pipeline.max_width = parse_value(&mut args, "--max-width")?
+            }
+            "--quality" => host_config.pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
+            "--strips" => host_config.pipeline.strips = parse_value(&mut args, "--strips")?,
+            "--token" => host_config.token = Some(next_value(&mut args, "--token")?),
             "--no-auth" => no_auth = true,
             "-h" | "--help" => {
                 print_host_help();
@@ -87,31 +108,31 @@ fn run_host(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     }
 
-    validate_pipeline(&config.pipeline)?;
+    validate_pipeline(&host_config.pipeline)?;
     if no_auth {
-        if !is_loopback(&config.bind) {
+        if !is_loopback(&host_config.bind) {
             bail!(
                 "--no-auth 只允许绑定回环地址（当前 --bind {}）",
-                config.bind
+                host_config.bind
             );
         }
-        config.require_auth = false;
-    } else {
-        config.require_auth = true;
-        config.token = token;
+        host_config.require_auth = false;
+        host_config.token = None;
     }
-    host::run(config)
+    host::run(host_config)
 }
 
-fn run_connect(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let mut addr = None;
-    let mut token = String::new();
+fn run_connect(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
+    let mut addr = config.client.last_host.clone();
+    let mut token = config.client.token.clone().unwrap_or_default();
     let mut reset_pin = false;
+    let mut headless = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--token" => token = next_value(&mut args, "--token")?,
             "--reset-pin" => reset_pin = true,
+            "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
             "-h" | "--help" => {
                 print_connect_help();
                 return Ok(());
@@ -124,16 +145,29 @@ fn run_connect(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
 
     let addr = addr.context("缺少主机地址，例如 `opendesk connect 192.168.1.20:47820`")?;
-    app::run_client(ClientConfig {
+    let client_config = ClientConfig {
         addr,
         token,
         reset_pin,
-    })
+    };
+    match headless {
+        Some(seconds) => client::run_headless(client_config, seconds),
+        None => app::run_client(client_config),
+    }
 }
 
-fn parse_local(first: String, mut args: impl Iterator<Item = String>) -> Result<LocalArgs> {
-    let mut kind = SourceKind::Display(0);
-    let mut config = PipelineConfig::default();
+fn parse_local(
+    first: String,
+    mut args: impl Iterator<Item = String>,
+    config: &Config,
+) -> Result<LocalArgs> {
+    let mut kind = SourceKind::Display(config.host.display);
+    let mut pipeline = PipelineConfig {
+        fps: config.host.fps,
+        max_width: config.host.max_width,
+        jpeg_quality: config.host.jpeg_quality,
+        strips: config.host.strips,
+    };
     let mut headless = None;
 
     let mut pending = if first.is_empty() { None } else { Some(first) };
@@ -148,10 +182,10 @@ fn parse_local(first: String, mut args: impl Iterator<Item = String>) -> Result<
         match arg.as_str() {
             "--test-pattern" => kind = SourceKind::TestPattern,
             "--display" => kind = SourceKind::Display(parse_value(&mut args, "--display")?),
-            "--fps" => config.fps = parse_value(&mut args, "--fps")?,
-            "--max-width" => config.max_width = parse_value(&mut args, "--max-width")?,
-            "--quality" => config.jpeg_quality = parse_value(&mut args, "--quality")?,
-            "--strips" => config.strips = parse_value(&mut args, "--strips")?,
+            "--fps" => pipeline.fps = parse_value(&mut args, "--fps")?,
+            "--max-width" => pipeline.max_width = parse_value(&mut args, "--max-width")?,
+            "--quality" => pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
+            "--strips" => pipeline.strips = parse_value(&mut args, "--strips")?,
             "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
             "-h" | "--help" => {
                 print_help();
@@ -161,10 +195,10 @@ fn parse_local(first: String, mut args: impl Iterator<Item = String>) -> Result<
         }
     }
 
-    validate_pipeline(&config)?;
+    validate_pipeline(&pipeline)?;
     Ok(LocalArgs {
         kind,
-        pipeline: config,
+        pipeline,
         headless,
     })
 }
@@ -204,12 +238,15 @@ fn is_loopback(bind: &str) -> bool {
 
 fn print_help() {
     println!(
-        "opendesk — Rust + Bevy 远程桌面（M1 本机回环 / M2 远程客户端）\n\
+        "opendesk — Rust + Bevy 远程桌面（本机回环 / QUIC 远程客户端）\n\
          \n\
          用法:\n\
            opendesk host [选项]              启动主机（被控端）\n\
            opendesk connect <HOST:PORT>      连接主机并打开预览窗口\n\
-           opendesk [选项]                   本机画面回环（M1）\n\
+           opendesk [选项]                   本机画面回环\n\
+         \n\
+         配置文件: %APPDATA%\\opendesk\\config.toml（OPENDESK_HOME 可覆盖目录）\n\
+         日志: 数据目录下 logs/opendesk.log（按天滚动）\n\
          \n\
          M1 / 本机回环选项:\n\
            --test-pattern   使用合成画面\n\
@@ -220,7 +257,7 @@ fn print_help() {
            --strips N       条纹并行数 1-16，默认 4\n\
            --headless SECS  无窗口运行并输出统计，低于 18 fps 时退出码 2\n\
          \n\
-         窗口快捷键: F3 统计叠加 / F11 全屏 / F12 断开（M2）/ R 重连（M2）\n\
+         窗口快捷键: F3 统计叠加 / F11 全屏 / F12 断开 / R 重连\n\
          \n\
          子命令帮助: opendesk host --help / opendesk connect --help"
     );
@@ -241,7 +278,7 @@ fn print_host_help() {
            --max-width N    输出最大宽度，默认 1920\n\
            --quality N      JPEG 质量 1-100，默认 70\n\
            --strips N       条纹并行数 1-16，默认 4\n\
-           --token HEX      使用指定配对令牌（默认读取/生成 %APPDATA%\\opendesk\\token）\n\
+           --token HEX      使用指定配对令牌（默认读取数据目录 token 文件）\n\
            --no-auth        关闭认证（仅允许 --bind 回环地址）"
     );
 }
@@ -253,8 +290,9 @@ fn print_connect_help() {
          用法: opendesk connect <HOST:PORT> [选项]\n\
          \n\
          选项:\n\
-           --token HEX      配对令牌（主机启动时打印）\n\
-           --reset-pin      主机身份变化时重新固定（TOFU）\n\
+           --token HEX      配对令牌（主机启动时打印；也可写在 config.toml 的 [client].token）\n\
+           --reset-pin      主机证书指纹变化时重新固定（TOFU）\n\
+           --headless SECS  无 GUI 压测模式：连接后运行指定秒数并输出帧率/延迟/内存统计\n\
          \n\
          快捷键: F3 统计叠加 / F11 全屏 / F12 断开 / R 重连"
     );

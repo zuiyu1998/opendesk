@@ -104,6 +104,96 @@ impl Store {
     }
 }
 
+/// `config.toml` 的完整结构（`serde` 反序列化 + 默认值）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct Config {
+    pub host: HostSection,
+    pub client: ClientSection,
+    pub log: LogSection,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HostSection {
+    pub bind: String,
+    pub port: u16,
+    pub display: u32,
+    pub fps: f32,
+    pub max_width: u32,
+    pub jpeg_quality: u8,
+    pub strips: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+pub struct ClientSection {
+    /// 未提供位置参数时使用的默认主机地址
+    pub last_host: Option<String>,
+    /// 可选的默认令牌（也可用 `--token` 覆盖）
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LogSection {
+    pub level: String,
+    /// 日志目录；为空时使用数据目录下的 `logs`
+    pub dir: Option<String>,
+}
+
+impl Default for HostSection {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0".into(),
+            port: crate::protocol::DEFAULT_PORT,
+            display: 0,
+            fps: 20.0,
+            max_width: 1920,
+            jpeg_quality: 70,
+            strips: 4,
+        }
+    }
+}
+
+impl Default for LogSection {
+    fn default() -> Self {
+        Self {
+            level: "info".into(),
+            dir: None,
+        }
+    }
+}
+
+impl Config {
+    /// 读取 `config.toml`；不存在时写入默认文件并返回默认值。
+    pub fn load(store: &Store) -> Result<(Self, PathBuf)> {
+        let path = store.dir().join("config.toml");
+        if !path.exists() {
+            let default = Self::default();
+            let text = toml::to_string_pretty(&default).context("生成默认配置失败")?;
+            std::fs::write(&path, text).with_context(|| format!("写入 {} 失败", path.display()))?;
+            return Ok((default, path));
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("读取 {} 失败", path.display()))?;
+        let config: Self = toml::from_str(&text)
+            .with_context(|| format!("解析 {} 失败（请检查 TOML 语法）", path.display()))?;
+        Ok((config, path))
+    }
+
+    /// 日志目录：配置覆盖或数据目录下的 `logs`。
+    pub fn log_dir(&self, store: &Store) -> PathBuf {
+        self.log
+            .dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| store.dir().join("logs"))
+    }
+}
+
 /// 默认数据目录。
 pub fn data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("OPENDESK_HOME") {
@@ -263,6 +353,34 @@ mod tests {
         store.clear_pin(addr).unwrap();
         assert!(store.load_pin(addr).unwrap().is_none());
         assert_eq!(store.load_pin(other).unwrap(), Some([1u8; 32]));
+    }
+
+    #[test]
+    fn config_load_creates_and_roundtrips() {
+        let dir = std::path::PathBuf::from("target/test-tmp").join(format!(
+            "config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::at(&dir).unwrap();
+        let (config, path) = Config::load(&store).unwrap();
+        assert!(path.exists(), "首次加载应生成 config.toml");
+        assert_eq!(config.host.port, 47820);
+        assert_eq!(config.host.fps, 20.0);
+
+        let mut edited = config.clone();
+        edited.host.fps = 15.0;
+        edited.host.max_width = 1280;
+        edited.log.level = "debug".to_string();
+        std::fs::write(&path, toml::to_string_pretty(&edited).unwrap()).unwrap();
+
+        let (reloaded, _) = Config::load(&store).unwrap();
+        assert_eq!(reloaded.host.fps, 15.0);
+        assert_eq!(reloaded.host.max_width, 1280);
+        assert_eq!(reloaded.log.level, "debug");
     }
 
     #[test]
