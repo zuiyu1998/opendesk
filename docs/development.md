@@ -83,12 +83,13 @@ cargo run --release -- connect 192.168.1.20:47820 --token <TOKEN>
 | 参数（connect） | 说明 |
 | --- | --- |
 | `--token HEX` | 配对令牌（主机启动时打印） |
-| `--reset-pin` | 主机身份变化后重新固定（TOFU） |
+| `--reset-pin` | 主机证书指纹变化后重新固定（TOFU） |
+| `--headless SECS` | 无 GUI 压测：连接后运行指定秒数，输出帧率/RTT/输入延迟/内存漂移 |
 
 快捷键：`F3` 统计叠加、`F11` 全屏、`F12` 断开、`R` 重连。
 
-数据目录：`%APPDATA%\opendesk`（`token`、`server_id`、`pins`）；可用 `OPENDESK_HOME` 覆盖，
-便携运行或沙箱环境建议指到项目内目录。
+数据目录：`%APPDATA%\opendesk`（`config.toml`、`token`、`cert.der`/`key.der`、`pins`、`logs/`）；
+可用 `OPENDESK_HOME` 覆盖，便携运行或沙箱环境建议指到项目内目录。
 
 ## 5. M1 验收
 
@@ -142,6 +143,17 @@ cargo run --release -- connect 127.0.0.1:47820 \
 
 跨机联调：Windows 防火墙首次弹窗需允许 **UDP 47820**（QUIC），确认两端同网段；
 企业网络可能拦截 UDP，必要时用 `--port` 换端口。传输已由 TLS 1.3 保护，但仍建议只在可信局域网测试。
+## 6.1 M4 验收（配置 / 日志 / Busy / 压测 / 打包）
+
+| 检查项 | 步骤 | 预期 |
+| --- | --- | --- |
+| AC-13 配置 | 首次运行任意子命令 | 数据目录生成 `config.toml`；修改 `[host].fps` 后未传 `--fps` 时生效 |
+| AC-13 日志 | 启动主机并连接一次 | `logs/opendesk.log.YYYY-MM-DD` 含连接、认证、会话结束记录（带 `session_id`/`peer`） |
+| AC-14 Busy | 一个客户端串流时再启动第二个 | 第二个收到 `Busy` 并关闭，第一个不受影响 |
+| AC-12 压测 | `powershell -ExecutionPolicy Bypass -File scripts/soak.ps1 -Minutes 30` | 主机/客户端 RSS 前段与后段中位数增长 < 10%，输出帧率与延迟摘要，无异常断线 |
+| 打包 | `powershell -ExecutionPolicy Bypass -File scripts/package.ps1` | `dist/opendesk-<version>-win64.zip` + `SHA256SUMS.txt` |
+
+日志默认级别 `info`，可在 `config.toml` 的 `[log].level` 调整为 `debug`/`warn`。
 
 ## 7. 构建配置
 
@@ -162,8 +174,8 @@ Bevy 在 `opt-level=0` 下明显卡顿；性能结论以 `--release` 为准。�
 
 | 层次 | 内容 | 命令 |
 | --- | --- | --- |
-| 单元测试（18 个） | 协议编解码/分帧/输入事件/按键数值、令牌与指纹存储、常量时间比较、条纹编解码往返、enigo 按键映射、空注入器、延迟分位数、证书生成 | `cargo test` |
-| 集成测试（6 个） | 真实 QUIC/TLS 回环串流、令牌错误、证书指纹变化、认证限速、输入回执与延迟、pins 存储 | `cargo test` |
+| 单元测试（20 个） | 协议编解码/分帧/输入事件/按键数值、配置解析、令牌与指纹存储、常量时间比较、条纹编解码往返、enigo 按键映射、延迟分位数、证书生成 | `cargo test` |
+| 集成测试（7 个） | 真实 QUIC/TLS 回环串流、令牌错误、证书指纹变化、认证限速、输入回执与延迟、单会话 Busy、pins 存储 | `cargo test` |
 | 无头验收 | `--headless` 管线 fps/耗时/丢帧 | 见第 5 节 |
 | GUI/重连/键鼠 | 手动矩阵 | 见第 6 节 |
 

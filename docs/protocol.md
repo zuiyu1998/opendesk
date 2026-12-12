@@ -59,7 +59,7 @@ sequenceDiagram
 - **令牌**：32 字节随机数（`BCryptGenRandom`）的十六进制，经 TLS 通道传输；
   主机常量时间比较，同一 IP 60 s 内失败 3 次后拒绝 60 s。
 - **版本**：不一致时返回 `VersionMismatch` 并关闭；认证/版本错误为致命错误，客户端不重试。
-- **并发**：主机串行 accept；同一时间一个活动会话（M4 可加 `Busy`）。
+- **并发**：主机同一时间只允许一个活动会话；第二个已认证连接收到 `Busy` 并关闭。
 
 ## 4. 消息定义
 
@@ -131,7 +131,7 @@ sequenceDiagram
 | 协议错误 | `Error{Protocol}` | 长度非法、无法解码、尾部多余数据 |
 | 认证失败 | `Error{Unauthorized}` | 令牌错误或风控限速；主机随后关闭 |
 | 版本不匹配 | `Error{VersionMismatch}` | 双方 `PROTOCOL_VERSION` 不一致 |
-| 已有会话 | `Error{Busy}` | 预留给 M4 的并发控制 |
+| 已有会话 | `Error{Busy}` | 已实现：第二个已认证连接收到 Busy 后关闭 |
 | 捕获失败 | `Error{ScreenUnavailable}` | 预留；当前采集失败直接结束会话 |
 | 空闲超时 | `Error{Timeout}` | 预留；当前由 QUIC idle timeout 处理 |
 | 内部错误 | `Error{Internal}` | 预留 |
