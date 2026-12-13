@@ -1,6 +1,6 @@
 [package]
 name = "opendesk"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.97"
 description = "远程桌面操作工具（Rust + Bevy）"
@@ -8,19 +8,29 @@ readme = "README.md"
 
 [dependencies]
 anyhow = "1.0"
+audiopus = "0.2.0"
+# bevy_text_edit 的虚拟键盘依赖 bevy_auto_timer 0.5 的 API（0.6 改了 AutoTimer 接口），
+# 这里直接锁定 0.5.0，避免解析到 0.6.1 后编译失败。
+bevy_auto_timer = "=0.5.0"
+# 社区文本输入实现：焦点/光标/过滤/占位符/Ctrl+V 由该 crate 处理。
+bevy_text_edit = "0.10.1"
+cpal = "0.18.2"
 crossbeam-channel = "0.5"
 enigo = "0.6"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 quinn = { version = "0.11", features = ["runtime-tokio", "rustls", "ring"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
+wasapi = "0.28.0"
 
 [dependencies.bevy]
 version = "0.20.1"
@@ -33,6 +43,8 @@ features = [
     "bevy_winit",
     "bevy_render",
     "default_font",
+    "system_font_discovery",
+    "png",
 ]
 
 [target.'cfg(windows)'.dependencies]
@@ -40,6 +52,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
@@ -55,7 +70,19 @@ opt-level = 3
 [profile.dev.package.ring]
 debug = 0
 
+# audiopus_sys 由 cc 构建 libopus；关闭其调试信息，避免 MSVC 链接时找不到 PDB 的告警。
+[profile.dev.package.audiopus_sys]
+debug = 0
+
 # 本机 MSVC（14.40）在 cc-rs 传入 /Z7 时会报 D8050（c1.dll 无法写入调试记录），
 # 关闭构建脚本的调试信息以规避；Rust 代码自身的调试信息不受影响。
 [profile.dev.build-override]
 debug = 0
+
+[lints.rust]
+# audiopus_sys 的 C 静态库引用 PDB，MSVC 链接时报 LNK4099；cc-rs 无法关闭该 /Z7。
+linker_messages = "allow"
+
+# 注意：Cargo.lock 中 gpu-allocator 0.28 的 `windows` 被手动对齐到 0.62.2（与 wgpu-hal 一致）。
+# gpu-allocator 允许 windows 0.53–0.62，而 wgpu-hal 固定 0.62；重新生成 lock 后若 wgpu-hal
+# 报 ID3D12Device 类型不匹配，把该依赖指回 windows 0.62.2 即可（见 docs/development.md）。

@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result, bail};
 
 /// 协议版本：传输与编码方式变更时递增。v3 增加输入事件与延迟回执。
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 /// 默认 TCP 端口（与文档中的 QUIC 端口保持一致，便于后续切换）。
 pub const DEFAULT_PORT: u16 = 47820;
 /// 单条消息长度上限。
@@ -35,6 +35,7 @@ const SERVER_FRAME_END: u8 = 4;
 const SERVER_STATS: u8 = 5;
 const SERVER_PONG: u8 = 6;
 const SERVER_ERROR: u8 = 7;
+const SERVER_AUDIO: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -273,6 +274,11 @@ pub enum ServerMsg {
     Error {
         code: ErrorCode,
         message: String,
+    },
+    /// Opus 音频帧（20 ms，48 kHz 立体声）
+    Audio {
+        seq: u32,
+        data: Vec<u8>,
     },
 }
 
@@ -582,6 +588,11 @@ pub fn encode_server(msg: &ServerMsg) -> Vec<u8> {
             w.u8(*code as u8).string(message);
             w.into_bytes()
         }
+        ServerMsg::Audio { seq, data } => {
+            let mut w = Writer::new(SERVER_AUDIO);
+            w.u32(*seq).bytes(data);
+            w.into_bytes()
+        }
     }
 }
 
@@ -621,6 +632,10 @@ pub fn decode_server(data: &[u8]) -> Result<ServerMsg> {
         SERVER_ERROR => ServerMsg::Error {
             code: ErrorCode::from_u8(r.u8()?),
             message: r.string(4096)?,
+        },
+        SERVER_AUDIO => ServerMsg::Audio {
+            seq: r.u32()?,
+            data: r.bytes(64 * 1024)?,
         },
         other => bail!("未知服务端消息类型 {other}"),
     };
@@ -723,6 +738,10 @@ mod tests {
             ServerMsg::Error {
                 code: ErrorCode::Unauthorized,
                 message: "bad token".into(),
+            },
+            ServerMsg::Audio {
+                seq: 7,
+                data: vec![1, 2, 3, 4],
             },
         ];
         for msg in messages {

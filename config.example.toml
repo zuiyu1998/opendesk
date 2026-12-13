@@ -15,10 +15,51 @@ jpeg_quality = 70
 strips = 4
 
 [client]
-# 未在命令行指定地址时使用
+# 未在命令行指定目标时使用；可写 9 位 ID 或 ip:port
 last_host = "192.168.1.20:47820"
 # 可选：默认配对令牌（也可用 --token 覆盖）
 token = ""
+
+[id]
+# 是否启用 ID 注册/查询（关闭后只能按 ip:port 连接）
+enabled = true
+# ID 服务地址（QUIC/UDP 47821）；局域网内自建 `opendesk id-server`
+server = "127.0.0.1:47821"
+
+[audio]
+# 是否传输系统声音；主机采集、客户端播放都受此开关控制（默认启用）
+# 改成 false 即关闭；也可用 --no-audio 临时关闭。
+# 运行中可用 GUI 的「关闭主机音频/关闭远程音频」或远程画面 F4 切换（无需重启）。
+enabled = true
+# Opus 码率（kbps）：16–256，默认 48；越高音质越好、带宽越大
+bitrate_kbps = 48
+
+[relay]
+# 中继/隧道（Phase 1）：默认关闭。启用后主机主动连中继（无需公网入站端口），
+# 客户端可用 `opendesk connect <ID> --relay` 走中继。
+# ID 服务需用 `--relay <本地址>` 启动并签发中继票据；ID 服务与中继必须共享
+# 数据目录下的 relay.secret（或手工复制同一文件）。
+enabled = false
+# 中继服务地址（ID 服务下发给客户端；主机反向隧道也连这里）
+server = "127.0.0.1:47822"
+# `opendesk relay` 监听地址/端口
+bind = "0.0.0.0"
+port = 47822
+# UDP 被封时的 TCP/TLS 回退端口（公网可设为 443，需要相应权限/防火墙放行）
+tcp_port = 47823
+# 每会话带宽上限（Mbps，0 = 不限）
+max_bandwidth_mbps = 0
+# 最大并发中继会话
+max_sessions = 1024
+
+[connection]
+# 连接策略（Phase 2）：优先直连/打洞，超时或失败后自动走中继。
+# 客户端 `--relay` 可强制中继，`--no-direct` 可跳过直连。
+prefer_direct = true
+# 直连/打洞总预算（毫秒）
+direct_timeout_ms = 1500
+# 中继连接预算（毫秒）
+relay_timeout_ms = 3000
 
 [log]
 # 日志级别: trace / debug / info / warn / error

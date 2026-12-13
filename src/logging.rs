@@ -19,7 +19,13 @@ pub fn init(level: &str, log_dir: &Path) -> Result<WorkerGuard> {
     let file_appender = tracing_appender::rolling::daily(log_dir, "opendesk.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
+    // 中文 UI 由系统字体渲染；parley/icu4x 缺少 CJK 分词模型时会在每次排版打印
+    // 「No segmentation model for complex script」错误。行宽已手工控制（NoWrap），
+    // 该告警没有实际影响，这里只关闭该 target，避免刷屏。
+    let directives = format!("{level},icu_segmenter=off,icu_provider=off");
+    let filter = EnvFilter::try_new(&directives)
+        .or_else(|_| EnvFilter::try_new("info,icu_segmenter=off,icu_provider=off"))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
 
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking)

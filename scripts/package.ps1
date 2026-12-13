@@ -20,7 +20,16 @@ Copy-Item "target\release\opendesk.exe" $stage
 Copy-Item "README.md" $stage
 Copy-Item "config.example.toml" $stage
 New-Item -ItemType Directory -Force (Join-Path $stage "docs") | Out-Null
-Copy-Item "docs\*.md" (Join-Path $stage "docs")
+$docsRoot = (Resolve-Path "docs").Path
+$docsDest = Join-Path $stage "docs"
+Get-ChildItem "docs" -Recurse -File |
+    Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } |
+    ForEach-Object {
+        $relative = $_.FullName.Substring($docsRoot.Length).TrimStart('\', '/')
+        $destination = Join-Path $docsDest $relative
+        New-Item -ItemType Directory -Force (Split-Path -Parent $destination) | Out-Null
+        Copy-Item $_.FullName $destination -Force
+    }
 
 $exePath = Join-Path $stage "opendesk.exe"
 $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -38,6 +38,15 @@ fn host_config() -> HostConfig {
         require_auth: true,
         inject: false,
         token: Some(TOKEN.into()),
+        audio: false,
+        audio_enabled: None,
+        audio_bitrate_kbps: 48,
+        id: None,
+        id_server: None,
+        relay: None,
+        relay_tcp: None,
+        events: None,
+        stop: None,
     }
 }
 
@@ -96,6 +105,13 @@ impl ClientHandle {
             addr: addr.to_string(),
             token: token.into(),
             reset_pin: false,
+            audio: false,
+            audio_enabled: None,
+            relay: false,
+            prefer_direct: true,
+            direct_timeout_ms: 1500,
+            relay_timeout_ms: 3000,
+            id_server: String::new(),
         };
         let join = client::spawn_with_store(config, store, event_tx, input_rx, Arc::clone(&stop));
         Self {

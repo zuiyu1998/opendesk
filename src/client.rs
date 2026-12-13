@@ -3,31 +3,52 @@
 use std::collections::VecDeque;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossbeam_channel::{Sender as EventSender, TrySendError};
-use quinn::Connection;
+use quinn::{Connection, Endpoint};
+use rustls::pki_types::ServerName;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::Receiver as InputReceiver;
 use tracing::{error, info, warn};
 
-use crate::config::{Store, hex_encode};
+use crate::audio::{AudioDecoder, AudioPlayer};
+use crate::config::{Store, hex_encode, valid_instance_id};
 use crate::decode::{self, DecodedFrame};
 use crate::encode::EncodedStrip;
+use crate::ids;
 use crate::protocol::{
     ClientMsg, ErrorCode, InputEvent, PROTOCOL_VERSION, ServerMsg, decode_server, encode_client,
 };
+use crate::relay;
+use crate::session;
 use crate::transport;
 
 /// 客户端连接参数。
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
+    /// 主机地址（`ip:port`）或 6–12 位数字 ID
     pub addr: String,
     pub token: String,
     /// 忽略已固定的证书指纹并重新固定（`--reset-pin`）
     pub reset_pin: bool,
+    /// 是否请求/播放主机音频（启动时的初始值；运行时可用共享开关静音）
+    pub audio: bool,
+    /// 运行时播放开关（GUI 使用）；`None` 时按 `audio` 初始值创建
+    pub audio_enabled: Option<Arc<AtomicBool>>,
+    /// 强制走中继路径（需要按 ID 连接；CLI `--relay`）
+    pub relay: bool,
+    /// 优先直连/打洞，失败自动走中继
+    pub prefer_direct: bool,
+    /// 直连/打洞总预算（毫秒）
+    pub direct_timeout_ms: u64,
+    /// 中继连接预算（毫秒）
+    pub relay_timeout_ms: u64,
+    /// 按 ID 连接时使用的 ID 服务地址
+    pub id_server: String,
 }
 
 /// 客户端向 UI 上报的事件。
@@ -38,6 +59,8 @@ pub enum ClientEvent {
     Connected {
         fingerprint: [u8; 32],
         session_id: u64,
+        /// 实际路径：`direct` 或 `relay`
+        path: &'static str,
     },
     Frame(Box<DecodedFrame>),
     Stats {
@@ -48,6 +71,8 @@ pub enum ClientEvent {
         input_p50_ms: f32,
         input_p95_ms: f32,
         input_samples: u32,
+        /// 音频包速率（包/秒，20 ms 包对应约 50/s）
+        audio_fps: f32,
     },
     Disconnected {
         reason: String,
@@ -159,6 +184,7 @@ async fn run_loop(
     transport::install_crypto_provider();
 
     let mut attempt = 0u32;
+    let path_state = Arc::new(AtomicU8::new(0));
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -166,8 +192,19 @@ async fn run_loop(
         info!(attempt, "尝试连接");
         let _ = events.send(ClientEvent::Connecting { attempt });
 
-        match connect_once(&config, &store, &events, &mut inputs, &stop).await {
-            Ok(()) => {
+        match connect_once(
+            &config,
+            &store,
+            &events,
+            &mut inputs,
+            &stop,
+            &path_state,
+            path_state.load(Ordering::Relaxed) == 2,
+        )
+        .await
+        {
+            Ok(path) => {
+                info!(path, "会话结束");
                 let _ = events.send(ClientEvent::Disconnected {
                     reason: "已断开".into(),
                     will_retry: false,
@@ -206,15 +243,172 @@ async fn run_loop(
     }
 }
 
+/// 连接策略：直连/打洞优先，失败自动中继；`prefer_relay` 用于重连时优先上次路径。
 async fn connect_once(
     config: &ClientConfig,
     store: &Store,
     events: &EventSender<ClientEvent>,
     inputs: &mut InputReceiver<InputEvent>,
     stop: &Arc<AtomicBool>,
-) -> Result<(), ConnectError> {
-    let addr = resolve(&config.addr)?;
+    path_state: &Arc<AtomicU8>,
+    prefer_relay: bool,
+) -> Result<&'static str, ConnectError> {
     let endpoint = transport::client_endpoint().map_err(|err| retry(format!("{err:#}")))?;
+
+    if !valid_instance_id(&config.addr) {
+        let addr = resolve(&config.addr)?;
+        return connect_direct_address(
+            config, store, events, inputs, stop, path_state, &endpoint, addr,
+        )
+        .await;
+    }
+
+    if config.id_server.is_empty() {
+        return Err(fatal(
+            "按 ID 连接需要 ID 服务地址（config.toml 的 [id].server 或 --id-server）",
+        ));
+    }
+
+    if !config.relay
+        && !prefer_relay
+        && config.prefer_direct
+        && let Ok(Some(path)) =
+            try_direct_punch(config, store, events, inputs, stop, path_state, &endpoint).await
+    {
+        return Ok(path);
+    }
+
+    let relay_error = match connect_relay(config, store, events, inputs, stop, path_state).await {
+        Ok(()) => return Ok("relay"),
+        Err(err) => {
+            if config.relay {
+                return Err(err);
+            }
+            err
+        }
+    };
+
+    if prefer_relay
+        && let Ok(Some(path)) =
+            try_direct_punch(config, store, events, inputs, stop, path_state, &endpoint).await
+    {
+        return Ok(path);
+    }
+
+    Err(relay_error)
+}
+
+/// 查询候选 + 请求打洞 + 在预算内尝试候选地址。
+async fn try_direct_punch(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    endpoint: &Endpoint,
+) -> Result<Option<&'static str>, ConnectError> {
+    let info = ids::lookup_punch(endpoint, &config.id_server, &config.addr)
+        .await
+        .map_err(|err| retry(format!("直连候选查询失败: {err:#}")))?;
+    let Some(info) = info else {
+        return Ok(None);
+    };
+    if info.candidates.is_empty() {
+        return Ok(None);
+    }
+    if let Err(err) = ids::request_punch(endpoint, &config.id_server, &config.addr).await {
+        warn!(error = %err, "打洞请求失败，仍尝试候选地址");
+    }
+    let deadline = Instant::now() + Duration::from_millis(config.direct_timeout_ms.max(200));
+    for candidate in &info.candidates {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(addr) = candidate.parse::<SocketAddr>() else {
+            continue;
+        };
+        match connect_direct_candidate(
+            config, store, events, inputs, stop, path_state, endpoint, addr, remaining,
+        )
+        .await
+        {
+            Ok(path) => return Ok(Some(path)),
+            Err(ConnectError::Fatal(reason)) => return Err(fatal(reason)),
+            Err(ConnectError::Retry(reason)) => {
+                warn!(candidate = %candidate, error = %reason, "直连候选失败");
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_direct_candidate(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<&'static str, ConnectError> {
+    let (client_config, observed) =
+        transport::client_config().map_err(|err| fatal(format!("TLS 配置失败: {err:#}")))?;
+    let connecting = endpoint
+        .connect_with(client_config, addr, transport::SERVER_NAME)
+        .map_err(|err| retry(format!("发起直连失败: {err}")))?;
+    let conn: Connection = tokio::time::timeout(timeout, connecting)
+        .await
+        .map_err(|_| retry("直连/打洞超时"))?
+        .map_err(|err| retry(format!("直连握手失败: {err}")))?;
+    let fingerprint = observed
+        .lock()
+        .map_err(|_| fatal("读取证书指纹失败"))?
+        .ok_or_else(|| fatal("未获得服务端证书指纹"))?;
+    verify_pin(
+        store,
+        &format!("id:{}", config.addr),
+        fingerprint,
+        config.reset_pin,
+    )?;
+    let (send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| retry(format!("打开双向流失败: {err}")))?;
+    let io = session::SessionIo::from_quic(send, recv);
+    let result = run_session(
+        io,
+        config,
+        events,
+        inputs,
+        stop,
+        path_state,
+        fingerprint,
+        addr.to_string(),
+        "direct",
+    )
+    .await;
+    conn.close(0u32.into(), b"client done");
+    result?;
+    Ok("direct")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_direct_address(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+) -> Result<&'static str, ConnectError> {
+    let pin_key = config.addr.clone();
     let (client_config, observed) =
         transport::client_config().map_err(|err| fatal(format!("TLS 配置失败: {err:#}")))?;
 
@@ -231,12 +425,165 @@ async fn connect_once(
         .lock()
         .map_err(|_| fatal("读取证书指纹失败"))?
         .ok_or_else(|| fatal("未获得服务端证书指纹"))?;
+    verify_pin(store, &pin_key, fingerprint, config.reset_pin)?;
 
-    match store.load_pin(&config.addr) {
+    let (send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| retry(format!("打开双向流失败: {err}")))?;
+    let io = session::SessionIo::from_quic(send, recv);
+    let result = run_session(
+        io,
+        config,
+        events,
+        inputs,
+        stop,
+        path_state,
+        fingerprint,
+        addr.to_string(),
+        "direct",
+    )
+    .await;
+    conn.close(0u32.into(), b"client done");
+    result?;
+    Ok("direct")
+}
+
+/// 中继路径：按 ID 查询中继票据，连中继、配对、嵌套 TLS，再进入统一会话处理。
+async fn connect_relay(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+) -> Result<(), ConnectError> {
+    if !valid_instance_id(&config.addr) {
+        return Err(fatal("中继连接需要按 ID 连接（6–12 位数字）"));
+    }
+    if config.id_server.is_empty() {
+        return Err(fatal(
+            "按 ID 中继连接需要 ID 服务地址（config.toml 的 [id].server 或 --id-server）",
+        ));
+    }
+    let relay = ids::lookup_relay_async(&config.id_server, &config.addr)
+        .await
+        .map_err(|err| retry(format!("中继信息查询失败: {err:#}")))?
+        .ok_or_else(|| {
+            fatal(format!(
+                "ID {} 未注册、主机不在线或未启用中继（ID 服务 {}）",
+                config.addr, config.id_server
+            ))
+        })?;
+
+    match connect_relay_quic(config, store, events, inputs, stop, path_state, &relay).await {
+        Ok(()) => Ok(()),
+        Err(quic_err) => {
+            if relay.relay_tcp_addr.is_empty() {
+                return Err(quic_err);
+            }
+            warn!(
+                relay = %relay.relay_addr,
+                tcp = %relay.relay_tcp_addr,
+                error = %quic_err,
+                "中继 QUIC 失败，尝试 TCP/TLS 回退"
+            );
+            connect_relay_tcp(config, store, events, inputs, stop, path_state, &relay).await
+        }
+    }
+}
+
+async fn connect_relay_quic(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    relay: &ids::RelayEndpoint,
+) -> Result<(), ConnectError> {
+    let pin_key = format!("id:{}", config.addr);
+
+    let endpoint = transport::client_endpoint().map_err(|err| retry(format!("{err:#}")))?;
+    let (relay_config, _) = transport::client_config_with_alpn(relay::ALPN)
+        .map_err(|err| fatal(format!("中继 TLS 配置失败: {err:#}")))?;
+    let addr: SocketAddr = relay
+        .relay_addr
+        .parse()
+        .map_err(|_| fatal(format!("中继地址 {} 非法", relay.relay_addr)))?;
+    let connecting = endpoint
+        .connect_with(relay_config, addr, transport::SERVER_NAME)
+        .map_err(|err| retry(format!("连接中继失败: {err}")))?;
+    let conn: Connection = tokio::time::timeout(
+        Duration::from_millis(config.relay_timeout_ms.max(500)),
+        connecting,
+    )
+    .await
+    .map_err(|_| retry("连接中继超时"))?
+    .map_err(|err| retry(format!("中继 QUIC 握手失败: {err}")))?;
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| retry(format!("打开中继流失败: {err}")))?;
+    transport::write_message(
+        &mut send,
+        &relay::encode_connect_client(relay.session_id, &relay.ticket),
+    )
+    .await
+    .map_err(|err| retry(format!("发送 ConnectClient 失败: {err:#}")))?;
+    let response = transport::read_message(&mut recv)
+        .await
+        .map_err(|err| retry(format!("读取 Paired 失败: {err:#}")))?;
+    relay::decode_paired(&response).map_err(|err| fatal(format!("中继拒绝连接: {err:#}")))?;
+
+    // ---- 嵌套 TLS：中继只转发字节，主机身份仍由证书指纹 TOFU 保证 ----
+    let stream = tokio::io::join(recv, send);
+    let (tls_config, observed) = transport::stream_client_config()
+        .map_err(|err| fatal(format!("嵌套 TLS 配置失败: {err:#}")))?;
+    let server_name = ServerName::try_from(transport::SERVER_NAME)
+        .map_err(|_| fatal("TLS 服务名非法"))?
+        .to_owned();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+        .connect(server_name, stream)
+        .await
+        .map_err(|err| retry(format!("中继嵌套 TLS 握手失败: {err}")))?;
+    let fingerprint = observed
+        .lock()
+        .map_err(|_| fatal("读取证书指纹失败"))?
+        .ok_or_else(|| fatal("未获得主机证书指纹"))?;
+    verify_pin(store, &pin_key, fingerprint, config.reset_pin)?;
+
+    let io = session::SessionIo::from_client_tls(tls);
+    let result = run_session(
+        io,
+        config,
+        events,
+        inputs,
+        stop,
+        path_state,
+        fingerprint,
+        relay.relay_addr.clone(),
+        "relay",
+    )
+    .await;
+    conn.close(0u32.into(), b"relay client done");
+    drop(endpoint);
+    result
+}
+
+/// TOFU 指纹校验/固定（直连与中继路径共用）。
+fn verify_pin(
+    store: &Store,
+    pin_key: &str,
+    fingerprint: [u8; 32],
+    reset_pin: bool,
+) -> Result<(), ConnectError> {
+    match store.load_pin(pin_key) {
         Ok(Some(pin)) if pin == fingerprint => {}
-        Ok(Some(pin)) if config.reset_pin => {
+        Ok(Some(pin)) if reset_pin => {
             store
-                .store_pin(&config.addr, fingerprint)
+                .store_pin(pin_key, fingerprint)
                 .map_err(|err| fatal(format!("更新证书指纹失败: {err:#}")))?;
             println!(
                 "[client] 已重置证书指纹: {} -> {}",
@@ -253,27 +600,114 @@ async fn connect_once(
         }
         Ok(None) => {
             store
-                .store_pin(&config.addr, fingerprint)
+                .store_pin(pin_key, fingerprint)
                 .map_err(|err| fatal(format!("记录证书指纹失败: {err:#}")))?;
         }
         Err(err) => return Err(fatal(format!("读取证书指纹记录失败: {err:#}"))),
     }
+    Ok(())
+}
 
-    let (mut send, mut recv) = conn
-        .open_bi()
+async fn connect_relay_tcp(
+    config: &ClientConfig,
+    store: &Store,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    relay: &ids::RelayEndpoint,
+) -> Result<(), ConnectError> {
+    let pin_key = format!("id:{}", config.addr);
+    let addr: SocketAddr = relay
+        .relay_tcp_addr
+        .parse()
+        .map_err(|_| fatal(format!("中继 TCP 地址 {} 非法", relay.relay_tcp_addr)))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(config.relay_timeout_ms.max(500)),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| retry("连接中继 TCP 超时"))?
+    .map_err(|err| retry(format!("连接中继 TCP 失败: {err}")))?;
+    let (outer_config, _) = transport::stream_client_config_with_alpn(relay::ALPN)
+        .map_err(|err| fatal(format!("中继 TCP TLS 配置失败: {err:#}")))?;
+    let server_name = ServerName::try_from(transport::SERVER_NAME)
+        .map_err(|_| fatal("TLS 服务名非法"))?
+        .to_owned();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(outer_config))
+        .connect(server_name, tcp)
         .await
-        .map_err(|err| retry(format!("打开双向流失败: {err}")))?;
+        .map_err(|err| retry(format!("中继 TCP TLS 握手失败: {err}")))?;
+    let mut stream: session::Duplex = Box::new(tls);
+    transport::write_message(
+        &mut stream,
+        &relay::encode_connect_client(relay.session_id, &relay.ticket),
+    )
+    .await
+    .map_err(|err| retry(format!("发送 ConnectClient 失败: {err:#}")))?;
+    let response = transport::read_message(&mut stream)
+        .await
+        .map_err(|err| retry(format!("读取 Paired 失败: {err:#}")))?;
+    relay::decode_paired(&response).map_err(|err| fatal(format!("中继拒绝连接: {err:#}")))?;
+
+    let (nested_config, observed) = transport::stream_client_config()
+        .map_err(|err| fatal(format!("嵌套 TLS 配置失败: {err:#}")))?;
+    let server_name = ServerName::try_from(transport::SERVER_NAME)
+        .map_err(|_| fatal("TLS 服务名非法"))?
+        .to_owned();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(nested_config))
+        .connect(server_name, stream)
+        .await
+        .map_err(|err| retry(format!("中继 TCP 嵌套 TLS 握手失败: {err}")))?;
+    let fingerprint = observed
+        .lock()
+        .map_err(|_| fatal("读取证书指纹失败"))?
+        .ok_or_else(|| fatal("未获得主机证书指纹"))?;
+    verify_pin(store, &pin_key, fingerprint, config.reset_pin)?;
+
+    let io = session::SessionIo::from_client_tls(tls);
+    run_session(
+        io,
+        config,
+        events,
+        inputs,
+        stop,
+        path_state,
+        fingerprint,
+        relay.relay_tcp_addr.clone(),
+        "relay",
+    )
+    .await
+}
+
+/// 统一会话处理：直连 QUIC 与中继嵌套 TLS 共用。
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    io: session::SessionIo,
+    config: &ClientConfig,
+    events: &EventSender<ClientEvent>,
+    inputs: &mut InputReceiver<InputEvent>,
+    stop: &Arc<AtomicBool>,
+    path_state: &Arc<AtomicU8>,
+    fingerprint: [u8; 32],
+    peer: String,
+    path: &'static str,
+) -> Result<(), ConnectError> {
+    let session::SessionIo {
+        mut reader,
+        mut writer,
+    } = io;
 
     // ---- 握手 ----
     let hello = ClientMsg::Hello {
         version: PROTOCOL_VERSION,
         token: config.token.clone(),
     };
-    transport::write_message(&mut send, &encode_client(&hello))
+    transport::write_message(&mut writer, &encode_client(&hello))
         .await
         .map_err(|err| retry(format!("发送 Hello 失败: {err:#}")))?;
 
-    let payload = transport::read_message(&mut recv)
+    let payload = transport::read_message(&mut reader)
         .await
         .map_err(|err| retry(format!("读取 Welcome 失败: {err:#}")))?;
     let welcome =
@@ -306,19 +740,52 @@ async fn connect_once(
     info!(
         session_id,
         fingerprint = %hex_encode(&fingerprint),
-        peer = %config.addr,
+        peer = %peer,
+        target = %config.addr,
+        path,
         "会话已连接"
     );
+    path_state.store(if path == "relay" { 2 } else { 1 }, Ordering::Relaxed);
     let _ = events.send(ClientEvent::Connected {
         fingerprint,
         session_id,
+        path,
     });
+
+    // ---- 音频：解码 Opus 并用 cpal 播放；设备不可用时只禁用音频 ----
+    let audio_enabled = config
+        .audio_enabled
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(config.audio)));
+    let mut audio_decoder = if config.audio {
+        match AudioDecoder::new() {
+            Ok(decoder) => Some(decoder),
+            Err(err) => {
+                eprintln!("[client] 音频解码不可用: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut audio_player = if audio_decoder.is_some() {
+        match AudioPlayer::start() {
+            Ok(player) => Some(player),
+            Err(err) => {
+                eprintln!("[client] 音频播放不可用（继续无音频串流）: {err:#}");
+                audio_decoder = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // ---- 读任务：只负责把完整消息交给主循环 ----
     let (msg_tx, mut msg_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-    let reader = tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         loop {
-            match transport::read_message(&mut recv).await {
+            match transport::read_message(&mut reader).await {
                 Ok(payload) => {
                     if msg_tx.send(payload).await.is_err() {
                         return;
@@ -343,6 +810,7 @@ async fn connect_once(
     let mut last_decode_ms = 0.0f32;
     let mut window_frames = 0u32;
     let mut window_bytes = 0u64;
+    let mut window_audio = 0u32;
 
     let result = loop {
         if stop.load(Ordering::Relaxed) {
@@ -350,11 +818,11 @@ async fn connect_once(
                 seq: input_seq.wrapping_add(1),
                 event: InputEvent::ReleaseAll,
             };
-            let _ = transport::write_message(&mut send, &encode_client(&release)).await;
+            let _ = transport::write_message(&mut writer, &encode_client(&release)).await;
             let bye = ClientMsg::Bye {
                 reason: "用户断开".into(),
             };
-            let _ = transport::write_message(&mut send, &encode_client(&bye)).await;
+            let _ = transport::write_message(&mut writer, &encode_client(&bye)).await;
             break Ok(());
         }
 
@@ -399,6 +867,16 @@ async fn connect_once(
                     ServerMsg::Pong { seq: _ } => {
                         last_rtt_ms = last_ping_sent.elapsed().as_secs_f32() * 1000.0;
                     }
+                    ServerMsg::Audio { data, .. } => {
+                        window_audio += 1;
+                        if audio_enabled.load(Ordering::Relaxed)
+                            && let (Some(decoder), Some(player)) =
+                                (&mut audio_decoder, &mut audio_player)
+                            && let Ok(pcm) = decoder.decode(&data)
+                        {
+                            player.push(&pcm);
+                        }
+                    }
                     ServerMsg::Stats { .. } => {}
                     ServerMsg::Error { code, message } => {
                         break Err(fatal(format!("主机错误 {code:?}: {message}")));
@@ -414,7 +892,7 @@ async fn connect_once(
                         pending_inputs.pop_front();
                     }
                     let msg = ClientMsg::Input { seq: input_seq, event };
-                    if let Err(err) = transport::write_message(&mut send, &encode_client(&msg)).await {
+                    if let Err(err) = transport::write_message(&mut writer, &encode_client(&msg)).await {
                         break Err(retry(format!("发送输入失败: {err:#}")));
                     }
                 }
@@ -422,7 +900,7 @@ async fn connect_once(
             _ = ping_tick.tick() => {
                 ping_seq = ping_seq.wrapping_add(1);
                 let ping = ClientMsg::Ping { seq: ping_seq };
-                if let Err(err) = transport::write_message(&mut send, &encode_client(&ping)).await {
+                if let Err(err) = transport::write_message(&mut writer, &encode_client(&ping)).await {
                     break Err(retry(format!("发送 Ping 失败: {err:#}")));
                 }
                 last_ping_sent = Instant::now();
@@ -438,18 +916,18 @@ async fn connect_once(
                     input_p50_ms: p50,
                     input_p95_ms: p95,
                     input_samples: latency_samples.len() as u32,
+                    audio_fps: window_audio as f32 / elapsed,
                 });
                 window_frames = 0;
                 window_bytes = 0;
+                window_audio = 0;
             }
             _ = tick.tick() => {}
         }
     };
 
-    reader.abort();
-    let _ = send.finish();
-    conn.close(0u32.into(), b"client done");
-    drop(endpoint);
+    reader_task.abort();
+    let _ = writer.shutdown().await;
     result
 }
 
@@ -460,6 +938,15 @@ fn resolve(addr: &str) -> Result<SocketAddr, ConnectError> {
     addrs
         .next()
         .ok_or_else(|| retry(format!("地址 {addr} 没有可用的 IP")))
+}
+
+/// 按 ID 连接时，证书指纹最近一次固定到的目标（供 UI 展示/测试）。
+pub fn pin_target(config: &ClientConfig) -> String {
+    if valid_instance_id(&config.addr) {
+        format!("id:{}", config.addr)
+    } else {
+        config.addr.clone()
+    }
 }
 
 async fn read_frame(
@@ -608,19 +1095,22 @@ pub fn run_headless(config: ClientConfig, seconds: f32) -> anyhow::Result<()> {
 
     let started = Instant::now();
     let mut frames = 0u64;
-    let mut last_stats: Option<(f32, f32)> = None;
+    let mut last_stats: Option<(f32, f32, f32)> = None;
     let mut rss_samples: Vec<(f32, u64)> = Vec::new();
     let mut next_sample = Instant::now();
     let mut disconnects = 0u32;
+    let mut path = "unknown";
 
     while started.elapsed().as_secs_f32() < seconds {
         match event_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(ClientEvent::Frame(_)) => frames += 1,
+            Ok(ClientEvent::Connected { path: actual, .. }) => path = actual,
             Ok(ClientEvent::Stats {
                 rtt_ms,
                 input_p95_ms,
+                audio_fps,
                 ..
-            }) => last_stats = Some((rtt_ms, input_p95_ms)),
+            }) => last_stats = Some((rtt_ms, input_p95_ms, audio_fps)),
             Ok(ClientEvent::Disconnected { reason, .. }) => {
                 disconnects += 1;
                 warn!(error = %reason, "压测期间连接中断");
@@ -643,7 +1133,7 @@ pub fn run_headless(config: ClientConfig, seconds: f32) -> anyhow::Result<()> {
         anyhow::bail!("压测期间没有收到帧");
     }
     let elapsed = started.elapsed().as_secs_f32();
-    let (rtt_ms, p95) = last_stats.unwrap_or((0.0, 0.0));
+    let (rtt_ms, p95, audio_fps) = last_stats.unwrap_or((0.0, 0.0, 0.0));
     // 保存原始采样，便于复核
     let mut csv = String::from("seconds,rss_kb\n");
     for (t, kb) in &rss_samples {
@@ -664,7 +1154,7 @@ pub fn run_headless(config: ClientConfig, seconds: f32) -> anyhow::Result<()> {
         None => "采样不足".to_string(),
     };
     println!(
-        "压测完成: {elapsed:.1}s，{frames} 帧（{:.1} fps），rtt {rtt_ms:.1} ms，输入 p95 {p95:.1} ms，断线 {disconnects} 次",
+        "压测完成: {elapsed:.1}s，{frames} 帧（{:.1} fps），rtt {rtt_ms:.1} ms，输入 p95 {p95:.1} ms，音频 {audio_fps:.0} 包/秒，断线 {disconnects} 次，路径 {path}",
         frames as f32 / elapsed,
     );
     println!("客户端 RSS（全程 min–max）: {}", fmt(total));

@@ -16,9 +16,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 应用层 ALPN。
 pub const ALPN: &[u8] = b"opendesk/1";
+/// 打洞探测 ALPN（只用于打开 NAT，不建立媒体会话）。
+pub const PUNCH_ALPN: &[u8] = b"opendesk-punch/1";
 /// TLS SNI 中使用的服务名（自签证书的 SAN）。
 pub const SERVER_NAME: &str = "opendesk.local";
 /// 空闲超时：与文档中的 15 s 保持一致。
@@ -37,6 +40,7 @@ fn transport_config() -> TransportConfig {
 }
 
 /// 主机证书材料（DER 与指纹）。
+#[derive(Clone)]
 pub struct CertMaterial {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
@@ -81,18 +85,40 @@ pub fn load_or_create_cert(dir: &Path) -> Result<CertMaterial> {
 
 /// 构造 QUIC 服务端配置。
 pub fn server_config(cert: &CertMaterial) -> Result<ServerConfig> {
+    server_config_with_alpn(cert, ALPN)
+}
+
+/// 构造指定 ALPN 的 QUIC 服务端配置（ID 服务使用独立 ALPN）。
+pub fn server_config_with_alpn(cert: &CertMaterial, alpn: &[u8]) -> Result<ServerConfig> {
+    let tls = tls_server_config(cert, alpn)?;
+    let quic_tls = QuicServerConfig::try_from(tls).context("构造 QUIC 服务端 TLS 失败")?;
+    let mut server = ServerConfig::with_crypto(Arc::new(quic_tls));
+    server.transport_config(Arc::new(transport_config()));
+    Ok(server)
+}
+
+/// 构造用于「流式嵌套 TLS」的服务端配置（中继路径使用）。
+pub fn stream_server_config(cert: &CertMaterial) -> Result<rustls::ServerConfig> {
+    stream_server_config_with_alpn(cert, ALPN)
+}
+
+/// 构造指定 ALPN 的流式 TLS 服务端配置（中继 TCP 外层 TLS 使用）。
+pub fn stream_server_config_with_alpn(
+    cert: &CertMaterial,
+    alpn: &[u8],
+) -> Result<rustls::ServerConfig> {
+    tls_server_config(cert, alpn)
+}
+
+fn tls_server_config(cert: &CertMaterial, alpn: &[u8]) -> Result<rustls::ServerConfig> {
     let certs = vec![CertificateDer::from(cert.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der.clone()));
     let mut tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("构造 rustls 服务端配置失败")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-
-    let quic_tls = QuicServerConfig::try_from(tls).context("构造 QUIC 服务端 TLS 失败")?;
-    let mut server = ServerConfig::with_crypto(Arc::new(quic_tls));
-    server.transport_config(Arc::new(transport_config()));
-    Ok(server)
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
 }
 
 /// 记录对端证书指纹的校验器（应用层再做 TOFU 比对）。
@@ -164,6 +190,31 @@ pub type ObservedFingerprint = Arc<Mutex<Option<[u8; 32]>>>;
 
 /// 构造 QUIC 客户端配置，并返回用于读取服务端证书指纹的槽位。
 pub fn client_config() -> Result<(ClientConfig, ObservedFingerprint)> {
+    client_config_with_alpn(ALPN)
+}
+
+/// 构造指定 ALPN 的 QUIC 客户端配置（ID 服务使用独立 ALPN）。
+pub fn client_config_with_alpn(alpn: &[u8]) -> Result<(ClientConfig, ObservedFingerprint)> {
+    let (tls, observed) = client_tls_config(alpn)?;
+    let quic_tls = QuicClientConfig::try_from(tls).context("构造 QUIC 客户端 TLS 失败")?;
+    let mut config = ClientConfig::new(Arc::new(quic_tls));
+    config.transport_config(Arc::new(transport_config()));
+    Ok((config, observed))
+}
+
+/// 构造用于「流式嵌套 TLS」的客户端配置（中继路径使用）。
+pub fn stream_client_config() -> Result<(rustls::ClientConfig, ObservedFingerprint)> {
+    client_tls_config(ALPN)
+}
+
+/// 构造指定 ALPN 的流式 TLS 客户端配置（中继 TCP 外层 TLS 使用）。
+pub fn stream_client_config_with_alpn(
+    alpn: &[u8],
+) -> Result<(rustls::ClientConfig, ObservedFingerprint)> {
+    client_tls_config(alpn)
+}
+
+fn client_tls_config(alpn: &[u8]) -> Result<(rustls::ClientConfig, ObservedFingerprint)> {
     let observed: ObservedFingerprint = Arc::new(Mutex::new(None));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -175,12 +226,8 @@ pub fn client_config() -> Result<(ClientConfig, ObservedFingerprint)> {
             observed: Arc::clone(&observed),
         }))
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-
-    let quic_tls = QuicClientConfig::try_from(tls).context("构造 QUIC 客户端 TLS 失败")?;
-    let mut config = ClientConfig::new(Arc::new(quic_tls));
-    config.transport_config(Arc::new(transport_config()));
-    Ok((config, observed))
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok((tls, observed))
 }
 
 /// 创建客户端 Endpoint（绑定随机本地 UDP 端口）。
@@ -195,8 +242,8 @@ pub fn client_endpoint() -> Result<quinn::Endpoint> {
     .context("创建 QUIC 客户端 Endpoint 失败")
 }
 
-/// 写入一条长度前缀消息。
-pub async fn write_message(send: &mut quinn::SendStream, payload: &[u8]) -> Result<()> {
+/// 写入一条长度前缀消息（可用于 QUIC 流或嵌套 TLS 流）。
+pub async fn write_message<W: AsyncWrite + Unpin>(send: &mut W, payload: &[u8]) -> Result<()> {
     if payload.len() > crate::protocol::MAX_MESSAGE {
         anyhow::bail!("消息 {} 字节超过上限", payload.len());
     }
@@ -207,8 +254,8 @@ pub async fn write_message(send: &mut quinn::SendStream, payload: &[u8]) -> Resu
     Ok(())
 }
 
-/// 读取一条长度前缀消息；对端关闭时返回错误。
-pub async fn read_message(recv: &mut quinn::RecvStream) -> Result<Vec<u8>> {
+/// 读取一条长度前缀消息（可用于 QUIC 流或嵌套 TLS 流）；对端关闭时返回错误。
+pub async fn read_message<R: AsyncRead + Unpin>(recv: &mut R) -> Result<Vec<u8>> {
     let mut len_bytes = [0u8; 4];
     recv.read_exact(&mut len_bytes)
         .await

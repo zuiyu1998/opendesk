@@ -2,13 +2,166 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.0.1] - 2026-12-12
+
+> 0.0.1 是按需求命名的「GUI / ID / 音频」功能版本；此前 M1–M4 的实现记录保留在下方
+> 0.1.0 段落中，里程碑编号仍以 [mvp.md](mvp.md) 为准。
+
+### 新增（图形启动器）
+
+- 无参数运行 `opendesk` 进入 Bevy 二合一启动器：左侧显示本机 ID、配对令牌（可复制到剪贴板）、
+  共享状态与「开始/停止共享」；右侧输入远程 ID 或 `ip:port` + 令牌后连接。连接成功切到全屏
+  远程画面，`F12` 返回启动器，`Esc` 退出。
+- 文本输入使用 **社区 crate `bevy_text_edit` 0.10.1**（兼容 Bevy 0.20）：点击聚焦、光标与
+  Home/End、正则过滤（地址/十六进制）、长度上限、占位符、`Ctrl+V` 粘贴（`arboard`），不再手写
+  按键→字符映射；`Enter` 连接、`Esc` 退出由应用处理。锁定 `bevy_auto_timer = 0.5.0`（0.6 改了
+  `AutoTimer` API）。
+- 启用 Bevy `system_font_discovery`：系统字体优先（Microsoft YaHei → Segoe UI → Consolas →
+  内嵌 FiraMono），启动器可显示中文；关闭 Bevy 的 `LogPlugin` 避免与进程日志冲突。
+- 仅更新变化的文本/颜色，避免逐帧触发排版；窗口默认 1180×680 逻辑像素。
+- `src/clipboard.rs`：Windows 剪贴板读写（COPY ID / 复制令牌按钮；输入框粘贴由 crate 负责）。
+
+### 新增（按 ID 连接）
+
+- `opendesk id-server`（`src/ids.rs`）：独立 QUIC + TLS 1.3 端点，ALPN `opendesk-id/1`，
+  UDP 47821；内存表 `ID -> {ip, port, secret}`，租约 45 s、主机每 10 s 续约，
+  同一 ID 由首个 secret 保护（抢注返回 `Conflict`）。
+- 主机：`--id` / `--id-server` / `--no-id`，持久化 `id`（9 位数字）与 `id.secret`；
+  后台上报注册状态，GUI 显示「已注册/未注册」。
+- 客户端：目标为 6–12 位纯数字时向 ID 服务查询地址（`lookup_async`，可在 tokio 运行时内调用），
+  再按普通地址连接；TOFU 固定键改为 `id:<ID>`，主机换 IP 后指纹仍能对上；
+  ID 不存在为致命错误，查询失败按可重试错误处理。
+- 协议升至 **v5**：新增 `ServerMsg::Audio`。
+
+### 新增（音频）
+
+- 主机：WASAPI 回环采集默认渲染设备（共享模式自动转为 48 kHz/16 bit/立体声），
+  Opus 编码 20 ms/帧（960 采样/声道），通过 `Audio{seq, data}` 与画面共用同一条 QUIC 流；
+  音频通道容量 8，满时丢包，不阻塞画面。
+- 客户端：Opus 解码为 f32，按输出设备采样率线性重采样、按声道数映射，写入有界环形缓冲
+  （约 2 秒，溢出丢最旧）后由 cpal 播放；输出设备缺失时打印警告并继续无音频串流。
+- 配置 `[audio].enabled` / `[audio].bitrate_kbps`（16–256，默认 48），**默认启用**；
+  命令行 `--no-audio` / `--audio` / `--audio-bitrate` 可临时覆盖；F3 叠加层显示 `audio N/s`（正常约 50）。
+- **运行时开关**：启动器新增「关闭/开启主机音频」与「关闭/开启远程音频」按钮，远程画面 `F4`
+  切换远程音频。主机采集线程检查共享 `AtomicBool`，静音时丢弃采集数据；客户端静音时跳过
+  解码/播放，F3 显示 `(muted)`。配置默认仍启用；启动时 `enabled=false` 的进程只能静音/恢复，
+  不能从关闭状态打开主机采集（不改变线路协议）。
+- 旧版生成的 `config.toml` 缺少 `[audio]`/`[id]`/`[relay]` 段时，启动会自动追加默认段
+  （音频默认启用、中继默认关闭），保留原文件内容，便于用户直接在配置中修改开关。
+- 新增依赖 `cpal` 0.18、`audiopus` 0.2、`wasapi` 0.28；`audiopus_sys` 关闭调试信息并用
+  `[lints.rust] linker_messages = "allow"` 屏蔽 MSVC `LNK4099`。
+- 新增依赖 `bevy_text_edit` 0.10.1（文本输入）与 `bevy_auto_timer` 0.5.0（版本锁定）；
+  `Cargo.lock` 中 `gpu-allocator` 的 `windows` 对齐到 0.62.2 以匹配 `wgpu-hal`。
+
+### 新增（中继 Phase 1）
+
+- **Phase 0 传输抽象**：新增 `src/session.rs` 的 `SessionIo`，主机/客户端会话处理与 `quinn`
+  流解耦；直连使用 QUIC 双工流，中继使用「QUIC 流 + 嵌套 TLS」。`Hello/Welcome/Frame/Audio/Input`
+  与协议 v5 不变；`transport::read_message/write_message` 改为泛型，证书/指纹逻辑复用。
+- **中继服务**：新增 `opendesk relay`（`src/relay.rs`，ALPN `opendesk-relay/1`，UDP 47822）。
+  主机反向隧道 `AllocateHost`、客户端 `ConnectClient`，按 `session_id` 配对两条双向流并只转发字节；
+  主机等待 120 s、会话上限可配（默认 1024）。
+- **端到端加密**：主机/客户端在配对流内再做一次 TLS 1.3（复用自签证书与指纹 TOFU），
+  中继无法解密或冒充主机；媒体协议仍为 v5。
+- **中继票据**：新增 `src/ticket.rs`，ID 服务与中继共享 `relay.secret`，用 HMAC-SHA256 签发
+  短期票据（host 300 s / client 60 s，绑定角色与 session）；中继校验签名/有效期/角色/session。
+- **ID 服务扩展**：新增 `SetRelaySession`、`HostTicket`、`LookupRelay` 请求与对应响应；
+  注册续约保留 `relay_session`；ID 服务可 `--relay ADDR` 启用车票签发。
+- **主机/客户端**：主机 `--relay ADDR`（或 `[relay].enabled`）建立反向隧道并上报会话；
+  客户端 `--relay` 按 ID 查询中继票据并连接。新增 `HostConfig.relay`、`ClientConfig.relay`；
+  中继路径日志 `path="relay"`。
+- **配置**：新增 `[relay] enabled/server/bind/port/max_sessions`（默认关闭）；旧配置自动补段。
+- **测试**：新增票据/中继控制消息单测与 `tests/relay_session.rs` 集成测试（ID + 中继 + 反向隧道
+  + 嵌套 TLS + 帧串流）；Phase 2 时为 33 单元 + 9 集成测试（Phase 3 后为 36 + 10）。
+
+### 新增（中继 Phase 2：打洞 + 自动回退）
+
+- **ID 打洞信令**：主机用媒体端点建立持久 `Control` 连接，ID 记录其 NAT 观察地址；
+  客户端 `LookupPunch` 取直连候选 + 中继票据，`Punch` 让 ID 向主机推送 `PunchNotify{client_addr}`；
+  新增响应 `ControlOk/FoundPunch/PunchAccepted/PunchUnavailable/PunchNotify`。
+- **打洞探测**：主机收到通知后向客户端观察地址发一次 `opendesk-punch/1` QUIC 探测（只打开 NAT），
+  客户端同时向候选发正常媒体 Initial；握手/证书 TOFU/协议 v5 不变。
+- **自动回退**：客户端默认直连/打洞优先，`direct_timeout_ms`（默认 1500）内失败自动走中继；
+  新增 `[connection] prefer_direct/direct_timeout_ms/relay_timeout_ms`；
+  CLI 新增 `--no-direct`/`--direct`，`--relay` 仍为强制中继。
+- **路径显示与重连**：`ClientEvent::Connected` 携带 `path`，F3 显示 `path: direct|relay`；
+  无头压测输出路径；客户端用 `AtomicU8` 记住上次路径，重连优先同路径。
+- **测试**：新增 `tests/punch_session.rs`（ID 控制 + 打洞信令 + 自动直连），
+  Phase 2 时为 33 单元 + 9 集成测试；`--no-direct` 实测中继 19.9 fps。
+
+### 新增（中继 Phase 3：TCP 回退 / IPv6 / 限速 / 指标）
+
+- **TCP/TLS 中继回退**：中继同时监听 QUIC（47822）与 TCP/TLS（`tcp_port` 默认 47823，公网可配 443）；
+  QUIC 中继失败时主机/客户端自动改走 TCP，配对、嵌套 TLS、协议 v5 不变。
+- **通用中继流**：`session::Duplex` 统一 QUIC/TCP 双工流，中继控制与字节转发不再依赖 `quinn` 流类型。
+- **IPv6**：监听地址支持 `::`/IPv6 字面量（`config::socket_addr`），ID 候选按 `[addr]:port` 格式化。
+- **限速与带宽**：ID 服务对同一 ID 的打洞请求限制为 60 s 内最多 6 次；中继支持
+  `max_bandwidth_mbps` 每会话带宽上限与 `max_sessions` 并发上限。
+- **指标**：`RelayHandle::metrics()` 返回 active/total/bytes；日志记录 TCP/QUIC 回退与配对。
+- **测试**：新增 `tests/relay_tcp_session.rs`（QUIC 地址不可达时 TCP 回退），
+  当前 38 单元 + 10 集成测试。
+- **30 min 直连长稳**：`scripts/soak.ps1 -Minutes 30` 通过：1800 s / 36000 帧（20.0 fps）、
+  音频 50 包/秒、0 断线；主机 RSS 前/后段中位数 29.6/29.6 MB（0.0%），
+  客户端 20.5/20.5 MB（0.2%）；TCP 中继回退另做短时冒烟。
+
+### 修复
+
+- 数据目录不可写时不再直接失败：`Store::default_store` 在 `%APPDATA%\opendesk` 创建失败
+  （如受限终端/沙箱）时回退到 exe 同目录 `.opendesk` 或当前目录 `.opendesk`，打印警告并继续运行；
+  显式设置 `OPENDESK_HOME` 时保持严格失败并给出路径/权限提示。
+- CLI 主机的 `HostHandle::join` 不再立即置位停止标志，`opendesk host` 可正常长期服务；
+  ID 服务的 `IdServer::join` 同理，避免打印监听信息后立刻退出。
+- `opendesk connect` 的位置参数地址现在优先于 `[client].last_host`：配置里已有默认地址时，
+  仍可用 `connect 127.0.0.1:47820` 显式覆盖（同时使用 `--id` 与位置参数会报错）。
+
+### 变更
+
+- 版本号由 0.1.0 改为 **0.0.1**（按需求命名，历史记录保留）。
+- 无子命令的默认行为由「M1 本机回环」改为 **GUI 启动器**；本机回环改为 `opendesk local`，
+  旧的 `--test-pattern`/`--headless` 无子命令形式仍可用。
+- 主机构造改为 `host::start`（返回可停止句柄）与 `HostEvent`，GUI 与 CLI 共用；
+  `accept_loop` 支持 `stop` 关闭 endpoint。
+
+### 文档
+
+- 新增 [server/README.md](server/README.md)：服务器功能文档（ID 服务/中继/隧道统一文档）
+  （后合并原 `tunnel.md` 与 protocol/architecture/development 中的重复章节）。**当时仅设计，后已实现。**
+
+### 测试与实测
+
+- 单元测试 20 → **29**（Opus 编码/解码往返、重采样、空包、ID 校验、ID 服务查询回环、剪贴板往返、
+  旧配置自动补 `[audio]`/`[id]` 段、`[audio] enabled=false` 解析）。
+- 集成测试仍为 **7** 个 QUIC 回环用例（`tests/m2_session.rs`）。
+- 回环实测（合成画面 1280×720 + 系统音频）：19.9 fps、音频 **50 包/秒**（20 ms Opus 帧）；
+  ID 服务注册 → 客户端按 ID 连接成功（RTT 0.2 ms）。
+- GUI 冒烟：`scripts/gui-capture.ps1` 让 Bevy 自截图 `target/gui-launcher.png`（2360×1360，
+  含中文，两栏布局与按钮/输入框正常）。
+- **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.3 MB），`opendesk.exe` SHA256
+  `e15793440b39b52db7e64d378fc5821718503a5d72a13aa699588d35bba793dc`；内含 README、
+  `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
+
 ## [Unreleased]
 
-### 修复（2026-12-12）
+### 修复（2026-12-13）
 
-- 数据目录不可写时不再直接失败：`Store::default_store` 在 `%APPDATA%\opendesk` 创建失败（如受限终端/沙箱）
-  时回退到 exe 同目录 `.opendesk` 或当前目录 `.opendesk`，打印警告并继续运行；显式设置
-  `OPENDESK_HOME` 时保持严格失败并给出路径/权限提示。
+- 中继 `AllocateHost` 现在强制校验 `ticket.id == id`，防止持有其他 ID host 票据的主机
+  为该 ID 分配中继会话。
+- ID 服务 `Control` 连接使用唯一 `epoch`：旧连接退出时只有仍是最新连接才删除通知通道，
+  避免误删新连接、丢失打洞通知。
+- `Register` 只在同一 secret 且租约仍有效时保留 `relay_session`/`public_addr`；
+  过期条目的旧状态不再带入新注册。
+
+### 文档（2026-12-13）
+
+- 新增 [server/api.md](server/api.md)：**语言无关**的服务器 API 规范（帧格式、消息表、状态机、
+  跨语言实现指南、线格式测试向量）；Rust 专属接口移到 [server/api-rust.md](server/api-rust.md)
+  （可选参考，非规范）。
+- `api.md` 补充：票据 ID 绑定、Control epoch、租约过期语义、QUIC/TLS profile、字段上限、
+  畸形帧处理、中继容量/唯一性原子性、半关闭/背压、持久化/重启、全消息 payload 测试向量。
+- **文档重组**：ID 服务、中继服务、NAT 打洞与隧道统一收敛到
+  [server/README.md](server/README.md) 下的功能子文档（`docs/server/`）。
+- `protocol.md` / `architecture.md` / `development.md` 删除重复的 ID/中继/部署章节，
+  保留摘要与指向统一文档的链接；README 与文档索引同步。
 
 ### 新增（M4 发布加固，2026-12-12）
 

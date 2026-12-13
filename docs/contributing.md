@@ -52,7 +52,7 @@
 - [ ] 采集/编码/管线改动是否跑过 `--headless`，并记录 fps、各阶段耗时与丢帧数（M1 门槛 ≥ 18 fps）？
 - [ ] 协议/认证/重连改动是否跑过 `cargo test --offline`（含 `tests/m2_session.rs`）？
 - [ ] 是否避免把配对令牌、主机身份或 pins 写进日志/错误信息？
-- [ ] Bevy UI 文本是否保持 ASCII（默认字体无 CJK，中文会显示为方块）？
+- [ ] Bevy UI 文本是否使用系统字体链（已启用 `system_font_discovery`，中文可显示）？远程叠加层是否仍以 ASCII 为主以避免逐帧排版？
 - [ ] 新增依赖是否必要？是否在 `Cargo.toml` 与 `architecture.md` 同步（并确认 MSVC 下 ring/cc 可编译）？
 - [ ] 错误路径是否可恢复：客户端不 panic、主机不断服？
 - [ ] 新增依赖是否必要？是否已在文档中记录用途与版本？
