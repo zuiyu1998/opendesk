@@ -1,0 +1,3 @@
+[submodule "docs/server"]
+	path = docs/server
+	url = ../opendesk-server-docs.git

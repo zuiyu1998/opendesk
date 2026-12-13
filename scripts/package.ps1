@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force (Join-Path $stage "docs") | Out-Null
 $docsRoot = (Resolve-Path "docs").Path
 $docsDest = Join-Path $stage "docs"
 Get-ChildItem "docs" -Recurse -File |
-    Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } |
+    Where-Object { $_.Name -ne '.git' -and $_.FullName -notmatch '[\\/]\.git[\\/]' } |
     ForEach-Object {
         $relative = $_.FullName.Substring($docsRoot.Length).TrimStart('\', '/')
         $destination = Join-Path $docsDest $relative
