@@ -42,6 +42,11 @@ cargo run --release -- connect 123456789 --token <TOKEN> --id-server 192.168.1.1
 cargo run --release -- connect 123456789 --token <TOKEN> --id-server 192.168.1.10:47821 --relay
 cargo run --release -- connect 192.168.1.20:47820 --token <TOKEN>
 
+# Windows 服务化（Phase A，需要管理员）：开机自启 + 用户会话 agent
+opendesk service install
+opendesk service start
+opendesk service status
+
 # 无 GUI 压测：连接后运行 N 秒，输出帧率/RTT/输入延迟/音频包速率/内存漂移
 cargo run --release -- connect 127.0.0.1:47820 --token <TOKEN> --headless 60
 ```

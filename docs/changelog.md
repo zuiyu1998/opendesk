@@ -137,10 +137,20 @@
 - GUI 冒烟：`scripts/gui-capture.ps1` 让 Bevy 自截图 `target/gui-launcher.png`（2360×1360，
   含中文，两栏布局与按钮/输入框正常）。
 - **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.3 MB），`opendesk.exe` SHA256
-  `e15793440b39b52db7e64d378fc5821718503a5d72a13aa699588d35bba793dc`；内含 README、
+  `f209efdba061e7808979de019bbae086e2d2eba67e917361867a77087e9fea30`；内含 README、
   `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
 
 ## [Unreleased]
+
+### 新增（服务化 Phase A，2026-12-14）
+
+- 新增 `opendesk service`：Windows 服务安装/卸载/启动/停止/状态；服务以 LocalSystem 运行，
+  监控活动控制台会话，通过 `WTSQueryUserToken` + `CreateProcessAsUserW` 在用户会话拉起 agent。
+- 新增 `opendesk agent`：在用户会话运行现有 host，使用用户 `%APPDATA%\opendesk` 数据目录，
+  通过随机命名管道每 5 s 发送心跳；服务 15 s 无心跳或进程退出时重启 agent。
+- 服务日志在 `%ProgramData%\opendesk\logs`；agent 日志在用户数据目录。
+- 说明：Phase A 不覆盖登录界面/UAC/多会话，管道 ACL 与优雅停止留待 Phase B；
+  当前环境未执行真实 `service install`（需要管理员权限）。
 
 ### 修复（2026-12-13）
 

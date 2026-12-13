@@ -7,6 +7,8 @@
 //! opendesk connect <HOST:PORT|ID> [--token HEX] [--no-audio] [--relay] ...
 //! opendesk id-server [--bind ADDR] [--port N] [--relay ADDR]  # ID 服务
 //! opendesk relay [--bind ADDR] [--port N]                     # 中继服务
+//! opendesk service <install|start|stop|status|uninstall|run>  # Windows 服务
+//! opendesk agent --pipe NAME [--data-dir DIR]                 # 用户会话 agent（服务拉起）
 //! opendesk local [--test-pattern] ... [--headless SECS]   # 本机回环
 //! ```
 
@@ -14,24 +16,34 @@ use anyhow::{Context, Result, bail};
 use opendesk::config::{Config, Store, valid_instance_id};
 use opendesk::{
     ClientConfig, HostConfig, PipelineConfig, SourceKind, app, capture, client, host, ids, logging,
-    pipeline, relay,
+    pipeline, relay, service,
 };
 
 fn main() -> Result<()> {
     capture::init_process_dpi_awareness();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // service/agent 自己按服务/用户数据目录初始化日志；主入口不要抢先设置全局 subscriber。
+    let internal = matches!(args.first().map(String::as_str), Some("service" | "agent"));
+
     let store = Store::default_store()?;
     let (config, config_path) = Config::load(&store)?;
     let log_dir = config.log_dir(&store);
-    let _guard = logging::init(&config.log.level, &log_dir)?;
+    let _guard = if internal {
+        None
+    } else {
+        Some(logging::init(&config.log.level, &log_dir)?)
+    };
     tracing::info!(config = %config_path.display(), log_dir = %log_dir.display(), "配置已加载");
 
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     match args.next().as_deref() {
         Some("host") => run_host(args, &config),
         Some("connect") => run_connect(args, &config),
         Some("id-server") => run_id_server(args, &config, &store),
         Some("relay") => run_relay(args, &config, &store),
+        Some("service") => run_service_command(args),
+        Some("agent") => run_agent_command(args),
         Some("local") => run_local(args, &config),
         Some("-h" | "--help") => {
             print_help();
@@ -405,6 +417,46 @@ fn run_relay(mut args: impl Iterator<Item = String>, config: &Config, store: &St
     )
 }
 
+fn run_service_command(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let Some(command) = args.next() else {
+        print_service_help();
+        return Ok(());
+    };
+    match command.as_str() {
+        "install" => service::install(),
+        "uninstall" => service::uninstall(),
+        "start" => service::start(),
+        "stop" => service::stop(),
+        "status" => service::status(),
+        "run" => service::run_dispatcher(),
+        "-h" | "--help" => {
+            print_service_help();
+            Ok(())
+        }
+        other => bail!("service 未知子命令 {other}；使用 `opendesk service --help` 查看用法"),
+    }
+}
+
+fn run_agent_command(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut pipe = None;
+    let mut data_dir = service::service_data_dir();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--pipe" => pipe = Some(next_value(&mut args, "--pipe")?),
+            "--data-dir" => {
+                data_dir = std::path::PathBuf::from(next_value(&mut args, "--data-dir")?)
+            }
+            "-h" | "--help" => {
+                print_agent_help();
+                return Ok(());
+            }
+            other => bail!("agent 未知参数 {other}；使用 `opendesk agent --help` 查看用法"),
+        }
+    }
+    let pipe = pipe.context("agent 缺少 --pipe（由服务自动传入）")?;
+    service::run_agent(pipe, data_dir)
+}
+
 fn run_local(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
     let mut kind = SourceKind::Display(config.host.display);
     let mut pipeline = pipeline_defaults(config);
@@ -529,6 +581,8 @@ fn print_help() {
            opendesk connect <ID|HOST:PORT>   连接主机（ID 或地址）\n\
            opendesk id-server [选项]         启动 ID 服务（把数字 ID 解析成主机地址）\n\
            opendesk relay [选项]             启动中继服务（打洞失败时转发加密字节流）\n\
+           opendesk service [子命令]         Windows 服务化（安装/启动/停止/状态）\n\
+           opendesk agent --pipe NAME        由服务在用户会话中拉起的 agent\n\
            opendesk local [选项]             本机画面回环\n\
          \n\
          配置文件: %APPDATA%\\opendesk\\config.toml（OPENDESK_HOME 可覆盖目录）\n\
@@ -629,6 +683,32 @@ fn print_relay_help() {
          说明: 中继只转发密文；主机与客户端在配对流内再做一次 TLS 1.3，\n\
                中继无法解密。ID 服务与中继必须共享同一 relay.secret\n\
                （默认数据目录下 relay.secret，可复制到另一台服务器）。"
+    );
+}
+
+fn print_service_help() {
+    println!(
+        "opendesk service — Windows 服务化（Phase A）\n\
+         \n\
+         用法: opendesk service <install|uninstall|start|stop|status|run>\n\
+         \n\
+         说明:\n\
+           服务以 LocalSystem 运行，监控活动控制台会话，拉起用户会话 agent；\n\
+           agent 运行现有 host 并通过命名管道发送心跳。\n\
+           服务日志/回退目录 %ProgramData%\\opendesk；agent 数据目录 %APPDATA%\\opendesk。\n\
+         \n\
+         安装/卸载需要管理员权限；安装后需先配置用户数据目录下的 config.toml。"
+    );
+}
+
+fn print_agent_help() {
+    println!(
+        "opendesk agent — 由服务在用户会话中启动的主机 agent\n\
+         \n\
+         用法: opendesk agent --pipe <命名管道> [--data-dir <目录>]\n\
+         \n\
+         说明: 通常不直接运行；服务会自动传入 --pipe 和 --data-dir。\n\
+               agent 运行 host 并每 5 s 发送心跳，服务在无心跳/进程退出时重启。"
     );
 }
 

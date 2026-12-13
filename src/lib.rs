@@ -19,6 +19,7 @@ pub mod logging;
 pub mod pipeline;
 pub mod protocol;
 pub mod relay;
+pub mod service;
 pub mod session;
 pub mod ticket;
 pub mod transport;
