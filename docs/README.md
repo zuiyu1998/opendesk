@@ -24,7 +24,7 @@
 | [server/relay-service.md](server/relay-service.md) | 中继服务：QUIC/TCP、会话配对、嵌套 TLS、限速/指标 |
 | [server/tunnel.md](server/tunnel.md) | 隧道与打洞：候选、打洞流程、直连优先、自动中继回退 |
 | [server/deployment.md](server/deployment.md) | 部署与验收：配置、CLI、端口、relay.secret、安全、测试/长稳 |
-| [server/service.md](server/service.md) | 服务化与会话（Phase A）：Windows 服务 + 用户会话 agent + IPC 心跳 |
+| [server/service.md](server/service.md) | 服务化与会话（Phase A/B）：Windows 服务 + 用户/SYSTEM agent + IPC 校验/心跳/优雅停止 |
 | [server/api.md](server/api.md) | **语言无关 API**：线格式、消息表、状态机、跨语言实现指南、测试向量 |
 | [server/api-rust.md](server/api-rust.md) | Rust 参考实现映射（非规范，仅对照当前代码） |
 | [architecture.md](architecture.md) | 组件职责、依赖选型、线程/任务模型、Bevy 集成、目录结构、配置与日志 |

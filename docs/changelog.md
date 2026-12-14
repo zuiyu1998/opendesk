@@ -137,10 +137,23 @@
 - GUI 冒烟：`scripts/gui-capture.ps1` 让 Bevy 自截图 `target/gui-launcher.png`（2360×1360，
   含中文，两栏布局与按钮/输入框正常）。
 - **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.3 MB），`opendesk.exe` SHA256
-  `f209efdba061e7808979de019bbae086e2d2eba67e917361867a77087e9fea30`；内含 README、
+  `6546a9961b272e54e979d9665e1bc94128a4e8cf452b831a8c38d281d5afa18a`；内含 README、
   `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
 
 ## [Unreleased]
+
+### 新增（服务化 Phase B，2026-12-14）
+
+- 登录界面支持：无用户令牌时使用 SYSTEM 主令牌并设置 `TokenSessionId`，在活动会话拉起 agent；
+  检测到用户令牌后自动切换为用户 agent。
+- IPC 加固：命名管道使用 SDDL（SYSTEM/管理员/交互用户），连接后校验客户端 PID 的会话与
+  可执行文件路径；不匹配直接断开。
+- 优雅停止：服务发送 `STOP`，agent 停止 host 后退出；6 s 超时才强制终止，替代 Phase A 的直接
+  `TerminateProcess`。
+- 新增 `opendesk service sas`：服务进程本地调用 `SendSAS` 触发 Ctrl+Alt+Del（需系统策略允许；
+  远程触发仍待后续协议/IPC）。
+- 仍限制：Winlogon/UAC 安全桌面完整操作、远程 SAS、多会话与自动更新未完成；未执行真实
+  `service install`。
 
 ### 新增（服务化 Phase A，2026-12-14）
 

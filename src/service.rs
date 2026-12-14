@@ -27,6 +27,7 @@ pub fn service_data_dir() -> PathBuf {
 mod windows_impl {
     use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -34,7 +35,7 @@ mod windows_impl {
 
     use anyhow::{Context, Result, bail};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use tracing::{info, warn};
     use windows_service::service::{
         ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
@@ -44,13 +45,24 @@ mod windows_impl {
     use windows_service::service_dispatcher;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service::ServiceControlAccept as Accept};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::Authentication::Identity::SendSAS;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SecurityImpersonation,
+        SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        TokenPrimary, TokenSessionId,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::RemoteDesktop::{
-        WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
-        WaitForSingleObject,
+        CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
@@ -137,6 +149,8 @@ mod windows_impl {
         process: HANDLE,
         pipe: String,
         heartbeat: Arc<Mutex<Instant>>,
+        stop_tx: tokio::sync::mpsc::Sender<()>,
+        privileged: bool,
     }
 
     impl AgentProcess {
@@ -152,9 +166,16 @@ mod windows_impl {
         }
 
         fn stop(&mut self) {
+            if self.process.is_null() {
+                return;
+            }
+            // 先请求 agent 优雅停止（host::stop），最多等 6 s，再强制终止。
+            let _ = self.stop_tx.try_send(());
             unsafe {
-                let _ = TerminateProcess(self.process, 1);
-                let _ = WaitForSingleObject(self.process, 5_000);
+                if WaitForSingleObject(self.process, 6_000) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(self.process, 1);
+                    let _ = WaitForSingleObject(self.process, 2_000);
+                }
                 let _ = CloseHandle(self.process);
             }
             self.process = std::ptr::null_mut();
@@ -189,7 +210,10 @@ mod windows_impl {
             let unhealthy = agent
                 .as_ref()
                 .is_some_and(|current| !current.alive() || !current.heartbeat_ok());
-            if session_changed || unhealthy || agent.is_none() {
+            let switch_to_user = agent
+                .as_ref()
+                .is_some_and(|current| current.privileged && user_token_available(session));
+            if session_changed || unhealthy || agent.is_none() || switch_to_user {
                 if let Some(mut current) = agent.take() {
                     current.stop();
                 }
@@ -201,6 +225,7 @@ mod windows_impl {
                                 session,
                                 pid = ?process_id(current.process),
                                 pipe = %current.pipe,
+                                privileged = current.privileged,
                                 "已在用户会话启动 agent"
                             );
                             agent = Some(current);
@@ -241,22 +266,98 @@ mod windows_impl {
         Some(profile.join("AppData").join("Roaming").join("opendesk"))
     }
 
-    fn spawn_agent(session: u32, fallback_dir: &Path) -> Result<AgentProcess> {
+    struct TokenGuard(HANDLE);
+
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn query_user_token(session: u32) -> Option<HANDLE> {
         let mut token: HANDLE = std::ptr::null_mut();
         let ok = unsafe { WTSQueryUserToken(session, &mut token) };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error()).context("WTSQueryUserToken 失败");
+        if ok == 0 || token.is_null() {
+            None
+        } else {
+            Some(token)
         }
+    }
 
-        // agent 以用户身份运行，数据目录优先使用该用户的 %APPDATA%\opendesk，
-        // 避免 SYSTEM 创建的 ProgramData 目录让普通用户无法写 token/证书。
-        let data_dir = user_data_dir(token).unwrap_or_else(|| fallback_dir.to_path_buf());
+    fn user_token_available(session: u32) -> bool {
+        query_user_token(session)
+            .map(|token| unsafe {
+                let _ = CloseHandle(token);
+            })
+            .is_some()
+    }
+
+    /// 登录界面/无用户会话时，用 SYSTEM 主令牌并设置到目标会话。
+    fn system_token_for_session(session: u32) -> Result<TokenGuard> {
+        let mut base: HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                &mut base,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("OpenProcessToken 失败");
+        }
+        let base = TokenGuard(base);
+        let mut primary: HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            DuplicateTokenEx(
+                base.0,
+                TOKEN_ALL_ACCESS,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            )
+        };
+        if ok == 0 || primary.is_null() {
+            return Err(std::io::Error::last_os_error()).context("DuplicateTokenEx 失败");
+        }
+        let primary = TokenGuard(primary);
+        let session_id = session;
+        let ok = unsafe {
+            SetTokenInformation(
+                primary.0,
+                TokenSessionId,
+                &session_id as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("SetTokenInformation 失败");
+        }
+        Ok(primary)
+    }
+
+    fn spawn_agent(session: u32, fallback_dir: &Path) -> Result<AgentProcess> {
+        let (token, privileged, user_profile) = match query_user_token(session) {
+            Some(token) => {
+                let profile = user_data_dir(token);
+                (TokenGuard(token), false, profile)
+            }
+            None => (system_token_for_session(session)?, true, None),
+        };
+
+        // 用户 agent 使用该用户的 %APPDATA%\opendesk；SYSTEM agent（登录界面）
+        // 使用 ProgramData 回退目录。
+        let data_dir = user_profile.unwrap_or_else(|| fallback_dir.to_path_buf());
 
         let pipe = format!(
             "{PIPE_PREFIX}{}",
             config::hex_encode(&config::random_bytes(8))
         );
-        let heartbeat = start_pipe_server(&pipe)?;
+        let (heartbeat, stop_tx) = start_pipe_server(&pipe, session)?;
 
         let exe = std::env::current_exe().context("读取当前 exe 路径失败")?;
         let command = format!(
@@ -273,7 +374,7 @@ mod windows_impl {
 
         let created = unsafe {
             CreateProcessAsUserW(
-                token,
+                token.0,
                 app_w.as_ptr(),
                 command_w.as_mut_ptr(),
                 std::ptr::null(),
@@ -286,9 +387,6 @@ mod windows_impl {
                 &mut info,
             )
         };
-        unsafe {
-            let _ = CloseHandle(token);
-        }
         if created == 0 {
             return Err(std::io::Error::last_os_error()).context("CreateProcessAsUserW 失败");
         }
@@ -300,13 +398,93 @@ mod windows_impl {
             process: info.hProcess,
             pipe,
             heartbeat,
+            stop_tx,
+            privileged,
         })
     }
 
-    fn start_pipe_server(pipe_name: &str) -> Result<Arc<Mutex<Instant>>> {
+    fn create_secure_pipe(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
+        // SYSTEM/Administrators/交互用户可连接；随机管道名 + 客户端校验再兜底。
+        let sddl: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)\0"
+            .encode_utf16()
+            .collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut size = 0u32;
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                &mut size,
+            )
+        };
+        if converted == 0 {
+            return ServerOptions::new().create(pipe_name);
+        }
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = unsafe {
+            ServerOptions::new().create_with_security_attributes_raw(
+                pipe_name,
+                &mut attributes as *mut SECURITY_ATTRIBUTES as *mut core::ffi::c_void,
+            )
+        };
+        unsafe {
+            let _ = LocalFree(descriptor);
+        }
+        result
+    }
+
+    fn validate_pipe_client(server: &NamedPipeServer, expected_session: u32) -> bool {
+        let mut pid = 0u32;
+        let ok = unsafe { GetNamedPipeClientProcessId(server.as_raw_handle() as HANDLE, &mut pid) };
+        if ok == 0 {
+            warn!("命名管道客户端 PID 读取失败");
+            return false;
+        }
+        let mut session = 0u32;
+        let ok = unsafe { ProcessIdToSessionId(pid, &mut session) };
+        if ok == 0 || session != expected_session {
+            warn!(pid, session, expected_session, "命名管道客户端会话不匹配");
+            return false;
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            warn!(pid, "命名管道客户端进程打开失败");
+            return false;
+        }
+        let mut buffer = vec![0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) };
+        unsafe {
+            let _ = CloseHandle(process);
+        }
+        if ok == 0 {
+            warn!(pid, "命名管道客户端路径读取失败");
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buffer[..size as usize]);
+        let expected = std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !path.eq_ignore_ascii_case(&expected) {
+            warn!(pid, path = %path, expected = %expected, "命名管道客户端路径不匹配");
+            return false;
+        }
+        true
+    }
+
+    fn start_pipe_server(
+        pipe_name: &str,
+        expected_session: u32,
+    ) -> Result<(Arc<Mutex<Instant>>, tokio::sync::mpsc::Sender<()>)> {
         let heartbeat = Arc::new(Mutex::new(Instant::now()));
         let heartbeat_for_thread = Arc::clone(&heartbeat);
         let pipe_name = pipe_name.to_string();
+        let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<()>(1);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
         std::thread::Builder::new()
@@ -323,7 +501,7 @@ mod windows_impl {
                     }
                 };
                 runtime.block_on(async move {
-                    let mut server = match ServerOptions::new().create(&pipe_name) {
+                    let server = match create_secure_pipe(&pipe_name) {
                         Ok(server) => server,
                         Err(err) => {
                             let _ = ready_tx.send(Err(anyhow::anyhow!("创建命名管道失败: {err}")));
@@ -334,17 +512,29 @@ mod windows_impl {
                     if server.connect().await.is_err() {
                         return;
                     }
+                    if !validate_pipe_client(&server, expected_session) {
+                        return;
+                    }
                     if let Ok(mut seen) = heartbeat_for_thread.lock() {
                         *seen = Instant::now();
                     }
+                    let (mut reader, mut writer) = tokio::io::split(server);
                     let mut buffer = [0u8; 128];
                     loop {
-                        match server.read(&mut buffer).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if let Ok(mut seen) = heartbeat_for_thread.lock() {
-                                    *seen = Instant::now();
+                        tokio::select! {
+                            result = reader.read(&mut buffer) => {
+                                match result {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if let Ok(mut seen) = heartbeat_for_thread.lock() {
+                                            *seen = Instant::now();
+                                        }
+                                    }
                                 }
+                            }
+                            _ = stop_rx.recv() => {
+                                let _ = writer.write_all(b"STOP\n").await;
+                                break;
                             }
                         }
                     }
@@ -353,7 +543,7 @@ mod windows_impl {
             .context("创建管道线程失败")?;
 
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Ok(())) => Ok(heartbeat),
+            Ok(Ok(())) => Ok((heartbeat, stop_tx)),
             Ok(Err(err)) => Err(err),
             Err(_) => bail!("命名管道创建超时"),
         }
@@ -453,6 +643,18 @@ mod windows_impl {
         Ok(())
     }
 
+    /// 本地触发一次 Secure Attention Sequence（Ctrl+Alt+Del）。
+    ///
+    /// 需要服务以 SYSTEM 运行且系统策略允许 `SendSAS`；这不是远程协议的一部分，
+    /// 远程触发应在 Phase C 通过认证 IPC/协议扩展实现。
+    pub fn sas() -> Result<()> {
+        unsafe {
+            SendSAS(0);
+        }
+        println!("已请求发送 Ctrl+Alt+Del（SendSAS）");
+        Ok(())
+    }
+
     /// agent 进程入口：在用户会话中运行 host，并通过命名管道发送心跳。
     pub fn run_agent(pipe_name: String, data_dir: PathBuf) -> Result<()> {
         std::fs::create_dir_all(&data_dir)
@@ -529,26 +731,44 @@ mod windows_impl {
                         client = Some(pipe);
                         break;
                     }
-                    Err(err) => {
+                    Err(_) => {
                         if stop.load(Ordering::SeqCst) {
                             return Err(anyhow::anyhow!("agent 已请求停止"));
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        let _ = err;
                     }
                 }
             }
-            let mut client = client.context("连接服务命名管道失败")?;
-            client.write_all(b"READY\n").await?;
+            let client = client.context("连接服务命名管道失败")?;
+            let (mut reader, mut writer) = tokio::io::split(client);
+            let remote_stop = Arc::new(AtomicBool::new(false));
+            let remote_stop_task = Arc::clone(&remote_stop);
+            let reader_task = tokio::spawn(async move {
+                let mut buffer = [0u8; 128];
+                loop {
+                    match reader.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if buffer[..read].windows(4).any(|part| part == b"STOP") {
+                                remote_stop_task.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            writer.write_all(b"READY\n").await?;
             loop {
-                if stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) || remote_stop.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Err(err) = client.write_all(b"PING\n").await {
+                if let Err(err) = writer.write_all(b"PING\n").await {
+                    reader_task.abort();
                     return Err(anyhow::anyhow!("服务心跳失败: {err}"));
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
+            reader_task.abort();
             Ok(())
         })
     }
@@ -564,7 +784,7 @@ mod windows_impl {
 }
 
 #[cfg(windows)]
-pub use windows_impl::{install, run_agent, run_dispatcher, start, status, stop, uninstall};
+pub use windows_impl::{install, run_agent, run_dispatcher, sas, start, status, stop, uninstall};
 
 #[cfg(not(windows))]
 pub fn run_dispatcher() -> Result<()> {
@@ -594,6 +814,11 @@ pub fn stop() -> Result<()> {
 #[cfg(not(windows))]
 pub fn status() -> Result<()> {
     bail!("Windows 服务仅支持 Windows")
+}
+
+#[cfg(not(windows))]
+pub fn sas() -> Result<()> {
+    bail!("SendSAS 仅支持 Windows")
 }
 
 #[cfg(not(windows))]

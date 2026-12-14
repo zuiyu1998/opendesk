@@ -428,6 +428,7 @@ fn run_service_command(mut args: impl Iterator<Item = String>) -> Result<()> {
         "start" => service::start(),
         "stop" => service::stop(),
         "status" => service::status(),
+        "sas" => service::sas(),
         "run" => service::run_dispatcher(),
         "-h" | "--help" => {
             print_service_help();
@@ -690,12 +691,13 @@ fn print_service_help() {
     println!(
         "opendesk service — Windows 服务化（Phase A）\n\
          \n\
-         用法: opendesk service <install|uninstall|start|stop|status|run>\n\
+         用法: opendesk service <install|uninstall|start|stop|status|sas|run>\n\
          \n\
          说明:\n\
            服务以 LocalSystem 运行，监控活动控制台会话，拉起用户会话 agent；\n\
            agent 运行现有 host 并通过命名管道发送心跳。\n\
            服务日志/回退目录 %ProgramData%\\opendesk；agent 数据目录 %APPDATA%\\opendesk。\n\
+           `sas` 本地触发 Ctrl+Alt+Del（SendSAS），需服务权限与系统策略允许。\n\
          \n\
          安装/卸载需要管理员权限；安装后需先配置用户数据目录下的 config.toml。"
     );
