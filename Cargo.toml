@@ -14,6 +14,7 @@ audiopus = "0.2.0"
 bevy_auto_timer = "=0.5.0"
 # 社区文本输入实现：焦点/光标/过滤/占位符/Ctrl+V 由该 crate 处理。
 bevy_text_edit = "0.10.1"
+clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 crossbeam-channel = "0.5"
 enigo = "0.6"

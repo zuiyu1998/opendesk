@@ -66,7 +66,7 @@
 
 ```bash
 cargo build --release                 # 发布构建（性能验证请用 release）
-cargo test                            # 33 单元 + 7 集成测试（QUIC 直连回环）
+cargo test                            # 37 单元 + 7 集成测试（QUIC 直连回环）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```

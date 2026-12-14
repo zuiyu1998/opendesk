@@ -1,29 +1,236 @@
 //! opendesk 命令行入口。
 //!
-//! 用法：
-//! ```text
-//! opendesk                                           # 图形启动器（GUI）
-//! opendesk host [--bind ADDR] [--port N] [--id ID] [--no-audio] [--relay ADDR] ...
-//! opendesk connect <HOST:PORT|ID> [--token HEX] [--no-audio] [--relay] ...
-//! opendesk relay [--bind ADDR] [--port N]                     # 中继服务
-//! opendesk service <install|start|stop|status|uninstall|run>  # Windows 服务
-//! opendesk agent --pipe NAME [--data-dir DIR]                 # 用户会话 agent（服务拉起）
-//! opendesk local [--test-pattern] ... [--headless SECS]   # 本机回环
-//! ```
+//! CLI 使用 `clap` derive 定义；无子命令时启动 GUI，`local`/顶层本机参数用于回环测试。
+
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
 use opendesk::config::{Config, Store, valid_instance_id};
 use opendesk::{
     ClientConfig, HostConfig, PipelineConfig, SourceKind, app, capture, client, host, logging,
     pipeline, relay, service,
 };
 
+#[derive(Parser, Debug)]
+#[command(
+    name = "opendesk",
+    version,
+    about = "Rust + Bevy 远程桌面（GUI / 主机 / 客户端 / 中继 / 服务化）",
+    long_about = None
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// 无子命令时的本机回环参数；不指定任何参数则启动 GUI。
+    #[command(flatten)]
+    local: LocalCli,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// 启动主机（被控端）
+    Host(HostArgs),
+    /// 连接主机（按 ID 或 ip:port）
+    Connect(ConnectArgs),
+    /// 启动中继服务
+    Relay(RelayArgs),
+    /// Windows 服务化（安装/启动/停止/状态/SAS）
+    Service(ServiceArgs),
+    /// 由服务在用户会话中拉起的 agent
+    Agent(AgentArgs),
+    /// 本机画面回环（M1 验证）
+    Local(LocalCli),
+}
+
+#[derive(Args, Debug, Default)]
+struct PipelineArgs {
+    /// 使用合成画面
+    #[arg(long)]
+    test_pattern: bool,
+    /// 显示器序号
+    #[arg(long, value_name = "N")]
+    display: Option<u32>,
+    /// 目标帧率
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f32>,
+    /// 输出最大宽度
+    #[arg(long = "max-width", value_name = "PX")]
+    max_width: Option<u32>,
+    /// JPEG 质量 1–100
+    #[arg(long, value_name = "N")]
+    quality: Option<u8>,
+    /// JPEG 条纹并行数 1–16
+    #[arg(long, value_name = "N")]
+    strips: Option<usize>,
+}
+
+#[derive(Args, Debug, Default)]
+struct LocalCli {
+    #[command(flatten)]
+    pipeline: PipelineArgs,
+    /// 无 GUI 运行指定秒数（压测）
+    #[arg(long, value_name = "SECS")]
+    headless: Option<f32>,
+}
+
+impl LocalCli {
+    fn is_empty(&self) -> bool {
+        !self.pipeline.test_pattern
+            && self.pipeline.display.is_none()
+            && self.pipeline.fps.is_none()
+            && self.pipeline.max_width.is_none()
+            && self.pipeline.quality.is_none()
+            && self.pipeline.strips.is_none()
+            && self.headless.is_none()
+    }
+}
+
+#[derive(Args, Debug)]
+struct HostArgs {
+    /// 监听地址
+    #[arg(long, value_name = "ADDR")]
+    bind: Option<String>,
+    /// 监听端口
+    #[arg(long, value_name = "PORT")]
+    port: Option<u16>,
+    /// 使用指定配对令牌
+    #[arg(long, value_name = "HEX")]
+    token: Option<String>,
+    /// 6–12 位数字连接 ID
+    #[arg(long, value_name = "ID", value_parser = parse_instance_id)]
+    id: Option<String>,
+    /// ID 服务地址
+    #[arg(long = "id-server", value_name = "ADDR")]
+    id_server: Option<String>,
+    /// 不注册 ID
+    #[arg(long = "no-id")]
+    no_id: bool,
+    /// 中继地址（QUIC）
+    #[arg(long, value_name = "ADDR")]
+    relay: Option<String>,
+    /// 中继 TCP/TLS 地址
+    #[arg(long = "relay-tcp", value_name = "ADDR")]
+    relay_tcp: Option<String>,
+    /// 关闭中继
+    #[arg(long = "no-relay")]
+    no_relay: bool,
+    /// 关闭系统音频采集
+    #[arg(long = "no-audio")]
+    no_audio: bool,
+    /// Opus 码率（kbps，16–256）
+    #[arg(long = "audio-bitrate", value_name = "KBPS")]
+    audio_bitrate: Option<u32>,
+    /// 关闭认证（仅限回环地址）
+    #[arg(long = "no-auth")]
+    no_auth: bool,
+    #[command(flatten)]
+    pipeline: PipelineArgs,
+}
+
+#[derive(Args, Debug)]
+struct ConnectArgs {
+    /// 目标 ID 或 ip:port
+    #[arg(value_name = "ID|HOST:PORT", conflicts_with = "id")]
+    addr: Option<String>,
+    /// 以 --id 指定连接目标
+    #[arg(long, value_name = "ID", value_parser = parse_instance_id)]
+    id: Option<String>,
+    /// 配对令牌
+    #[arg(long, value_name = "HEX")]
+    token: Option<String>,
+    /// 忽略并重新固定证书指纹
+    #[arg(long = "reset-pin")]
+    reset_pin: bool,
+    /// 无 GUI 运行指定秒数
+    #[arg(long, value_name = "SECS")]
+    headless: Option<f32>,
+    /// ID 服务地址
+    #[arg(long = "id-server", value_name = "ADDR")]
+    id_server: Option<String>,
+    /// 强制走中继（需要按 ID 连接）
+    #[arg(long)]
+    relay: bool,
+    /// 关闭中继
+    #[arg(long = "no-relay")]
+    no_relay: bool,
+    /// 跳过直连/打洞
+    #[arg(long = "no-direct")]
+    no_direct: bool,
+    /// 强制优先直连
+    #[arg(long)]
+    direct: bool,
+    /// 关闭客户端音频
+    #[arg(long = "no-audio")]
+    no_audio: bool,
+    /// 强制开启客户端音频（含无头模式）
+    #[arg(long)]
+    audio: bool,
+}
+
+#[derive(Args, Debug)]
+struct RelayArgs {
+    /// 监听地址
+    #[arg(long, value_name = "ADDR")]
+    bind: Option<String>,
+    /// QUIC 监听端口
+    #[arg(long, value_name = "PORT")]
+    port: Option<u16>,
+    /// TCP/TLS 回退端口
+    #[arg(long = "tcp-port", value_name = "PORT")]
+    tcp_port: Option<u16>,
+    /// 最大并发中继会话
+    #[arg(long = "max-sessions", value_name = "N")]
+    max_sessions: Option<usize>,
+    /// 每会话带宽上限（Mbps，0=不限）
+    #[arg(long = "max-bandwidth-mbps", value_name = "N")]
+    max_bandwidth_mbps: Option<u32>,
+}
+
+#[derive(Args, Debug)]
+struct ServiceArgs {
+    #[command(subcommand)]
+    command: ServiceCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCommand {
+    /// 安装服务
+    Install,
+    /// 卸载服务
+    Uninstall,
+    /// 启动服务
+    Start,
+    /// 停止服务
+    Stop,
+    /// 查询状态
+    Status,
+    /// 本地触发 Ctrl+Alt+Del（SendSAS）
+    Sas,
+    /// 由 SCM 调用的服务入口
+    Run,
+}
+
+#[derive(Args, Debug)]
+struct AgentArgs {
+    /// 服务创建的命名管道
+    #[arg(long, value_name = "PIPE")]
+    pipe: String,
+    /// agent 数据目录
+    #[arg(long = "data-dir", value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+}
+
 fn main() -> Result<()> {
     capture::init_process_dpi_awareness();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = Cli::parse();
     // service/agent 自己按服务/用户数据目录初始化日志；主入口不要抢先设置全局 subscriber。
-    let internal = matches!(args.first().map(String::as_str), Some("service" | "agent"));
+    let internal = matches!(
+        &cli.command,
+        Some(Command::Service(_)) | Some(Command::Agent(_))
+    );
 
     let store = Store::default_store()?;
     let (config, config_path) = Config::load(&store)?;
@@ -35,24 +242,23 @@ fn main() -> Result<()> {
     };
     tracing::info!(config = %config_path.display(), log_dir = %log_dir.display(), "配置已加载");
 
-    let mut args = args.into_iter();
-    match args.next().as_deref() {
-        Some("host") => run_host(args, &config),
-        Some("connect") => run_connect(args, &config),
-        Some("relay") => run_relay(args, &config, &store),
-        Some("service") => run_service_command(args),
-        Some("agent") => run_agent_command(args),
-        Some("local") => run_local(args, &config),
-        Some("-h" | "--help") => {
-            print_help();
-            Ok(())
-        }
-        Some(flag) if flag.starts_with("--") => {
-            let local = parse_local(flag.to_string(), args, &config)?;
-            run_local_mode(local)
-        }
-        Some(other) => bail!("未知子命令 {other}；使用 --help 查看用法"),
-        None => run_launcher(&config, &store),
+    match cli.command {
+        Some(Command::Host(args)) => run_host(args, &config),
+        Some(Command::Connect(args)) => run_connect(args, &config),
+        Some(Command::Relay(args)) => run_relay(args, &config, &store),
+        Some(Command::Service(args)) => run_service_command(args),
+        Some(Command::Agent(args)) => run_agent_command(args),
+        Some(Command::Local(args)) => run_local(args, &config),
+        None if cli.local.is_empty() => run_launcher(&config, &store),
+        None => run_local(cli.local, &config),
+    }
+}
+
+fn parse_instance_id(raw: &str) -> Result<String, String> {
+    if valid_instance_id(raw) {
+        Ok(raw.to_string())
+    } else {
+        Err("ID 必须是 6–12 位数字".to_string())
     }
 }
 
@@ -149,19 +355,44 @@ fn run_local_mode(args: LocalArgs) -> Result<()> {
     app::run_local(args.kind, args.pipeline)
 }
 
-fn run_host(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
+fn apply_pipeline(args: &PipelineArgs, source: &mut SourceKind, pipeline: &mut PipelineConfig) {
+    if args.test_pattern {
+        *source = SourceKind::TestPattern;
+    } else if let Some(display) = args.display {
+        *source = SourceKind::Display(display);
+    }
+    if let Some(fps) = args.fps {
+        pipeline.fps = fps;
+    }
+    if let Some(max_width) = args.max_width {
+        pipeline.max_width = max_width;
+    }
+    if let Some(quality) = args.quality {
+        pipeline.jpeg_quality = quality;
+    }
+    if let Some(strips) = args.strips {
+        pipeline.strips = strips;
+    }
+}
+
+fn run_host(args: HostArgs, config: &Config) -> Result<()> {
+    let mut source = SourceKind::Display(config.host.display);
+    let mut pipeline = pipeline_defaults(config);
+    apply_pipeline(&args.pipeline, &mut source, &mut pipeline);
+    validate_pipeline(&pipeline)?;
+
     let mut host_config = HostConfig {
-        bind: config.host.bind.clone(),
-        port: config.host.port,
-        source: SourceKind::Display(config.host.display),
-        pipeline: pipeline_defaults(config),
+        bind: args.bind.unwrap_or_else(|| config.host.bind.clone()),
+        port: args.port.unwrap_or(config.host.port),
+        source,
+        pipeline,
         require_auth: true,
         inject: true,
-        token: None,
-        audio: config.audio.enabled,
+        token: args.token,
+        audio: config.audio.enabled && !args.no_audio,
         audio_enabled: None,
-        audio_bitrate_kbps: config.audio.bitrate_kbps,
-        id: None,
+        audio_bitrate_kbps: args.audio_bitrate.unwrap_or(config.audio.bitrate_kbps),
+        id: args.id,
         id_server: if config.id.enabled {
             Some(config.id.server.clone())
         } else {
@@ -184,59 +415,30 @@ fn run_host(mut args: impl Iterator<Item = String>, config: &Config) -> Result<(
         stop: None,
         sas_tx: None,
     };
-    let mut no_auth = false;
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bind" => host_config.bind = next_value(&mut args, "--bind")?,
-            "--port" => host_config.port = parse_value(&mut args, "--port")?,
-            "--display" => {
-                host_config.source = SourceKind::Display(parse_value(&mut args, "--display")?)
-            }
-            "--test-pattern" => host_config.source = SourceKind::TestPattern,
-            "--fps" => host_config.pipeline.fps = parse_value(&mut args, "--fps")?,
-            "--max-width" => {
-                host_config.pipeline.max_width = parse_value(&mut args, "--max-width")?
-            }
-            "--quality" => host_config.pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
-            "--strips" => host_config.pipeline.strips = parse_value(&mut args, "--strips")?,
-            "--token" => host_config.token = Some(next_value(&mut args, "--token")?),
-            "--id" => {
-                let id = next_value(&mut args, "--id")?;
-                if !valid_instance_id(&id) {
-                    bail!("--id 必须是 6–12 位数字，收到 {id}");
-                }
-                host_config.id = Some(id);
-            }
-            "--id-server" => host_config.id_server = Some(next_value(&mut args, "--id-server")?),
-            "--no-id" => host_config.id_server = None,
-            "--relay" => host_config.relay = Some(next_value(&mut args, "--relay")?),
-            "--relay-tcp" => host_config.relay_tcp = Some(next_value(&mut args, "--relay-tcp")?),
-            "--no-relay" => {
-                host_config.relay = None;
-                host_config.relay_tcp = None;
-            }
-            "--no-audio" => host_config.audio = false,
-            "--audio-bitrate" => {
-                host_config.audio_bitrate_kbps = parse_value(&mut args, "--audio-bitrate")?
-            }
-            "--no-auth" => no_auth = true,
-            "-h" | "--help" => {
-                print_host_help();
-                return Ok(());
-            }
-            other => bail!("host 未知参数 {other}；使用 `opendesk host --help` 查看用法"),
-        }
+    if let Some(id_server) = args.id_server {
+        host_config.id_server = Some(id_server);
     }
-
+    if args.no_id {
+        host_config.id_server = None;
+    }
+    if let Some(relay_addr) = args.relay {
+        host_config.relay = Some(relay_addr);
+    }
+    if let Some(relay_tcp) = args.relay_tcp {
+        host_config.relay_tcp = Some(relay_tcp);
+    }
+    if args.no_relay {
+        host_config.relay = None;
+        host_config.relay_tcp = None;
+    }
     if let Some(relay_addr) = &host_config.relay
         && host_config.relay_tcp.is_none()
     {
         host_config.relay_tcp = Some(relay::tcp_addr_for(relay_addr, config.relay.tcp_port));
     }
 
-    validate_pipeline(&host_config.pipeline)?;
-    if no_auth {
+    if args.no_auth {
         if !is_loopback(&host_config.bind) {
             bail!(
                 "--no-auth 只允许绑定回环地址（当前 --bind {}）",
@@ -249,69 +451,40 @@ fn run_host(mut args: impl Iterator<Item = String>, config: &Config) -> Result<(
     host::run(host_config)
 }
 
-fn run_connect(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
+fn run_connect(args: ConnectArgs, config: &Config) -> Result<()> {
     let configured_addr = config.client.last_host.clone();
-    let mut positional_addr: Option<String> = None;
-    let mut token = config.client.token.clone().unwrap_or_default();
-    let mut id_server = if config.id.enabled {
-        config.id.server.clone()
-    } else {
-        String::new()
-    };
-    let mut reset_pin = false;
-    let mut headless = None;
-    let mut audio = config.audio.enabled;
-    let mut force_audio = false;
-    let mut explicit_id = None;
-    let mut relay = false;
-    let mut prefer_direct = config.connection.prefer_direct;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--token" => token = next_value(&mut args, "--token")?,
-            "--reset-pin" => reset_pin = true,
-            "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
-            "--id" => {
-                let id = next_value(&mut args, "--id")?;
-                if !valid_instance_id(&id) {
-                    bail!("--id 必须是 6–12 位数字，收到 {id}");
-                }
-                explicit_id = Some(id);
-            }
-            "--id-server" => id_server = next_value(&mut args, "--id-server")?,
-            "--relay" => relay = true,
-            "--no-relay" => relay = false,
-            "--no-direct" => prefer_direct = false,
-            "--direct" => prefer_direct = true,
-            "--no-audio" => audio = false,
-            "--audio" => {
-                audio = true;
-                force_audio = true;
-            }
-            "-h" | "--help" => {
-                print_connect_help();
-                return Ok(());
-            }
-            other if !other.starts_with('-') => {
-                if positional_addr.is_some() {
-                    bail!("connect 只接受一个连接目标（位置参数或 --id 二选一）");
-                }
-                positional_addr = Some(other.to_string());
-            }
-            other => bail!("connect 未知参数 {other}；使用 `opendesk connect --help` 查看用法"),
+    let id_server = args.id_server.unwrap_or_else(|| {
+        if config.id.enabled {
+            config.id.server.clone()
+        } else {
+            String::new()
         }
-    }
+    });
+    let token = args
+        .token
+        .unwrap_or_else(|| config.client.token.clone().unwrap_or_default());
+    let relay = args.relay && !args.no_relay;
+    let prefer_direct = if args.direct {
+        true
+    } else if args.no_direct {
+        false
+    } else {
+        config.connection.prefer_direct
+    };
+    let force_audio = args.audio;
+    let audio = if args.audio {
+        true
+    } else if args.no_audio {
+        false
+    } else {
+        config.audio.enabled
+    };
+    let headless = args.headless;
 
-    if explicit_id.is_some() && positional_addr.is_some() {
-        bail!("不能同时使用 --id 和位置参数指定连接目标");
-    }
     // 优先级：--id > 位置参数 > 配置里的 [client].last_host
-    let addr = explicit_id
-        .or(positional_addr)
-        .or(configured_addr)
-        .context(
-            "缺少连接目标：`opendesk connect <ID>` 或 `opendesk connect 192.168.1.20:47820`",
-        )?;
+    let addr = args.id.or(args.addr).or(configured_addr).context(
+        "缺少连接目标：`opendesk connect <ID>` 或 `opendesk connect 192.168.1.20:47820`",
+    )?;
     if valid_instance_id(&addr) && id_server.is_empty() {
         bail!("按 ID {addr} 连接需要 ID 服务地址；请在配置 [id].server 或 --id-server 中指定");
     }
@@ -321,7 +494,7 @@ fn run_connect(mut args: impl Iterator<Item = String>, config: &Config) -> Resul
     let client_config = ClientConfig {
         addr,
         token,
-        reset_pin,
+        reset_pin: args.reset_pin,
         // 无头模式默认不打开扬声器；显式 --audio 时用于验证音频链路
         audio: audio && (headless.is_none() || force_audio),
         audio_enabled: None,
@@ -337,107 +510,47 @@ fn run_connect(mut args: impl Iterator<Item = String>, config: &Config) -> Resul
     }
 }
 
-fn run_relay(mut args: impl Iterator<Item = String>, config: &Config, store: &Store) -> Result<()> {
-    let mut bind = config.relay.bind.clone();
-    let mut port = config.relay.port;
-    let mut tcp_port = config.relay.tcp_port;
-    let mut max_sessions = config.relay.max_sessions as usize;
-    let mut max_bandwidth_mbps = config.relay.max_bandwidth_mbps;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bind" => bind = next_value(&mut args, "--bind")?,
-            "--port" => port = parse_value(&mut args, "--port")?,
-            "--tcp-port" => tcp_port = parse_value(&mut args, "--tcp-port")?,
-            "--max-sessions" => max_sessions = parse_value(&mut args, "--max-sessions")?,
-            "--max-bandwidth-mbps" => {
-                max_bandwidth_mbps = parse_value(&mut args, "--max-bandwidth-mbps")?
-            }
-            "-h" | "--help" => {
-                print_relay_help();
-                return Ok(());
-            }
-            other => bail!("relay 未知参数 {other}；使用 `opendesk relay --help` 查看用法"),
-        }
-    }
+fn run_relay(args: RelayArgs, config: &Config, store: &Store) -> Result<()> {
     relay::run(
-        bind,
-        port,
-        tcp_port,
+        args.bind.unwrap_or_else(|| config.relay.bind.clone()),
+        args.port.unwrap_or(config.relay.port),
+        args.tcp_port.unwrap_or(config.relay.tcp_port),
         store.relay_secret()?,
-        max_sessions,
-        max_bandwidth_mbps,
+        args.max_sessions
+            .unwrap_or(config.relay.max_sessions as usize),
+        args.max_bandwidth_mbps
+            .unwrap_or(config.relay.max_bandwidth_mbps),
     )
 }
 
-fn run_service_command(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let Some(command) = args.next() else {
-        print_service_help();
-        return Ok(());
-    };
-    match command.as_str() {
-        "install" => service::install(),
-        "uninstall" => service::uninstall(),
-        "start" => service::start(),
-        "stop" => service::stop(),
-        "status" => service::status(),
-        "sas" => service::sas(),
-        "run" => service::run_dispatcher(),
-        "-h" | "--help" => {
-            print_service_help();
-            Ok(())
-        }
-        other => bail!("service 未知子命令 {other}；使用 `opendesk service --help` 查看用法"),
+fn run_service_command(args: ServiceArgs) -> Result<()> {
+    match args.command {
+        ServiceCommand::Install => service::install(),
+        ServiceCommand::Uninstall => service::uninstall(),
+        ServiceCommand::Start => service::start(),
+        ServiceCommand::Stop => service::stop(),
+        ServiceCommand::Status => service::status(),
+        ServiceCommand::Sas => service::sas(),
+        ServiceCommand::Run => service::run_dispatcher(),
     }
 }
 
-fn run_agent_command(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let mut pipe = None;
-    let mut data_dir = service::service_data_dir();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--pipe" => pipe = Some(next_value(&mut args, "--pipe")?),
-            "--data-dir" => {
-                data_dir = std::path::PathBuf::from(next_value(&mut args, "--data-dir")?)
-            }
-            "-h" | "--help" => {
-                print_agent_help();
-                return Ok(());
-            }
-            other => bail!("agent 未知参数 {other}；使用 `opendesk agent --help` 查看用法"),
-        }
-    }
-    let pipe = pipe.context("agent 缺少 --pipe（由服务自动传入）")?;
-    service::run_agent(pipe, data_dir)
+fn run_agent_command(args: AgentArgs) -> Result<()> {
+    service::run_agent(
+        args.pipe,
+        args.data_dir.unwrap_or_else(service::service_data_dir),
+    )
 }
 
-fn run_local(mut args: impl Iterator<Item = String>, config: &Config) -> Result<()> {
+fn run_local(args: LocalCli, config: &Config) -> Result<()> {
     let mut kind = SourceKind::Display(config.host.display);
     let mut pipeline = pipeline_defaults(config);
-    let mut headless = None;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--test-pattern" => kind = SourceKind::TestPattern,
-            "--display" => kind = SourceKind::Display(parse_value(&mut args, "--display")?),
-            "--fps" => pipeline.fps = parse_value(&mut args, "--fps")?,
-            "--max-width" => pipeline.max_width = parse_value(&mut args, "--max-width")?,
-            "--quality" => pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
-            "--strips" => pipeline.strips = parse_value(&mut args, "--strips")?,
-            "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
-            "-h" | "--help" => {
-                print_local_help();
-                return Ok(());
-            }
-            other => bail!("local 未知参数 {other}；使用 `opendesk local --help` 查看用法"),
-        }
-    }
-
+    apply_pipeline(&args.pipeline, &mut kind, &mut pipeline);
     validate_pipeline(&pipeline)?;
     run_local_mode(LocalArgs {
         kind,
         pipeline,
-        headless,
+        headless: args.headless,
     })
 }
 
@@ -448,48 +561,6 @@ fn pipeline_defaults(config: &Config) -> PipelineConfig {
         jpeg_quality: config.host.jpeg_quality,
         strips: config.host.strips,
     }
-}
-
-fn parse_local(
-    first: String,
-    mut args: impl Iterator<Item = String>,
-    config: &Config,
-) -> Result<LocalArgs> {
-    let mut kind = SourceKind::Display(config.host.display);
-    let mut pipeline = pipeline_defaults(config);
-    let mut headless = None;
-
-    let mut pending = if first.is_empty() { None } else { Some(first) };
-    loop {
-        let arg = match pending.take() {
-            Some(arg) => arg,
-            None => match args.next() {
-                Some(arg) => arg,
-                None => break,
-            },
-        };
-        match arg.as_str() {
-            "--test-pattern" => kind = SourceKind::TestPattern,
-            "--display" => kind = SourceKind::Display(parse_value(&mut args, "--display")?),
-            "--fps" => pipeline.fps = parse_value(&mut args, "--fps")?,
-            "--max-width" => pipeline.max_width = parse_value(&mut args, "--max-width")?,
-            "--quality" => pipeline.jpeg_quality = parse_value(&mut args, "--quality")?,
-            "--strips" => pipeline.strips = parse_value(&mut args, "--strips")?,
-            "--headless" => headless = Some(parse_value(&mut args, "--headless")?),
-            "-h" | "--help" => {
-                print_local_help();
-                std::process::exit(0);
-            }
-            other => bail!("未知参数 {other}；使用 --help 查看用法"),
-        }
-    }
-
-    validate_pipeline(&pipeline)?;
-    Ok(LocalArgs {
-        kind,
-        pipeline,
-        headless,
-    })
 }
 
 fn validate_pipeline(config: &PipelineConfig) -> Result<()> {
@@ -505,162 +576,49 @@ fn validate_pipeline(config: &PipelineConfig) -> Result<()> {
     Ok(())
 }
 
-fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
-    iter.next().with_context(|| format!("{flag} 缺少取值"))
-}
-
-fn parse_value<T: std::str::FromStr>(
-    iter: &mut impl Iterator<Item = String>,
-    flag: &str,
-) -> Result<T>
-where
-    T::Err: std::fmt::Display,
-{
-    let raw = next_value(iter, flag)?;
-    raw.parse::<T>()
-        .map_err(|err| anyhow::anyhow!("{flag} 取值 {raw} 无法解析: {err}"))
-}
-
 fn is_loopback(bind: &str) -> bool {
     matches!(bind, "127.0.0.1" | "::1" | "localhost")
 }
 
-fn print_help() {
-    println!(
-        "opendesk — Rust + Bevy 远程桌面（0.0.1：GUI 启动器 / 按 ID 连接 / 音频）\n\
-         \n\
-         用法:\n\
-           opendesk                          打开图形启动器（主机共享 + 连接远程）\n\
-           opendesk host [选项]              启动主机（被控端）\n\
-           opendesk connect <ID|HOST:PORT>   连接主机（ID 或地址）\n\
-           opendesk relay [选项]             启动中继服务（打洞失败时转发加密字节流）\n\
-           opendesk service [子命令]         Windows 服务化（安装/启动/停止/状态）\n\
-           opendesk agent --pipe NAME        由服务在用户会话中拉起的 agent\n\
-           opendesk local [选项]             本机画面回环\n\
-         \n\
-         配置文件: %APPDATA%\\opendesk\\config.toml（OPENDESK_HOME 可覆盖目录）\n\
-         日志: 数据目录下 logs/opendesk.log（按天滚动）\n\
-         \n\
-         常用示例:\n\
-           opendesk relay --bind 0.0.0.0 --port 47822\n\
-           opendesk host --id 123456789 --id-server 192.168.1.2:47821 --relay 192.168.1.2:47822\n\
-           opendesk connect 123456789 --token <TOKEN> --relay\n\
-         \n\
-         窗口快捷键: F3 统计叠加 / F11 全屏 / F12 返回启动器（断开）/ R 重连\n\
-         子命令帮助: opendesk host --help / connect --help / relay --help / local --help"
-    );
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn print_host_help() {
-    println!(
-        "opendesk host — 启动主机（被控端），等待客户端连接\n\
-         \n\
-         用法: opendesk host [选项]\n\
-         \n\
-         选项:\n\
-           --bind ADDR          监听地址，默认 0.0.0.0\n\
-           --port PORT          监听端口，默认 47820\n\
-           --test-pattern       使用合成画面（无屏幕环境）\n\
-           --display N          显示器序号，默认 0\n\
-           --fps N              目标帧率，默认 20\n\
-           --max-width N        输出最大宽度，默认 1920\n\
-           --quality N          JPEG 质量 1-100，默认 70\n\
-           --strips N           条纹并行数 1-16，默认 4\n\
-           --token HEX          使用指定配对令牌（默认读取数据目录 token 文件）\n\
-           --id ID              指定 6–12 位数字 ID（默认使用数据目录 id 文件）\n\
-           --id-server ADDR     ID 服务地址（默认取 config.toml 的 [id].server）\n\
-           --no-id              不注册 ID（客户端只能按地址连接）\n\
-           --relay ADDR         中继地址（默认取 [relay].enabled/server）\n\
-           --relay-tcp ADDR     中继 TCP/TLS 地址（UDP 被封时回退；默认按 [relay].tcp_port 推导）\n\
-           --no-relay           不建立中继反向隧道\n\
-           --no-audio           不采集/发送系统声音\n\
-           --audio-bitrate N    音频 Opus 码率 kbps，默认 48\n\
-           --no-auth            关闭认证（仅允许 --bind 回环地址）"
-    );
-}
+    #[test]
+    fn cli_defaults_to_gui() {
+        let cli = Cli::try_parse_from(["opendesk"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.local.is_empty());
+    }
 
-fn print_connect_help() {
-    println!(
-        "opendesk connect — 连接主机并显示远程画面\n\
-         \n\
-         用法: opendesk connect <ID|HOST:PORT> [选项]\n\
-         \n\
-         选项:\n\
-           --id ID          6–12 位数字 ID（与位置参数二选一）\n\
-           --id-server ADDR 按 ID 连接时使用的 ID 服务地址\n\
-           --relay          强制走中继（需要按 ID 连接）\n\
-           --no-relay       不强制中继（仍按直连优先策略自动回退）\n\
-           --no-direct      跳过直连/打洞，直接走中继\n\
-           --direct         强制直连优先（默认）\n\
-           --token HEX      配对令牌（主机启动时打印；也可写在 config.toml 的 [client].token）\n\
-           --reset-pin      主机证书指纹变化时重新固定（TOFU）\n\
-           --no-audio       不播放主机音频\n\
-           --audio          强制开启音频（含 --headless）\n\
-           --headless SECS  无 GUI 压测模式：连接后运行指定秒数并输出帧率/延迟/内存统计\n\
-         \n\
-         快捷键: F3 统计叠加 / F11 全屏 / F12 断开 / R 重连"
-    );
-}
+    #[test]
+    fn cli_parses_host_id() {
+        let cli = Cli::try_parse_from(["opendesk", "host", "--id", "123456789"]).unwrap();
+        match cli.command {
+            Some(Command::Host(args)) => assert_eq!(args.id.as_deref(), Some("123456789")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 
-fn print_relay_help() {
-    println!(
-        "opendesk relay — 中继服务（主机反向隧道 + 客户端连接，按会话配对字节流）\n\
-         \n\
-         用法: opendesk relay [选项]\n\
-         \n\
-         选项:\n\
-           --bind ADDR          监听地址，默认 0.0.0.0\n\
-           --port PORT          监听端口，默认 47822（UDP/QUIC）\n\
-           --tcp-port PORT      TCP/TLS 回退端口，默认 47823（公网可设为 443）\n\
-           --max-sessions N     最大并发中继会话，默认 1024\n\
-           --max-bandwidth-mbps N  每会话带宽上限（0 = 不限）\n\
-         \n\
-         说明: 中继只转发密文；主机与客户端在配对流内再做一次 TLS 1.3，\n\
-               中继无法解密。ID 服务与中继必须共享同一 relay.secret\n\
-               （默认数据目录下 relay.secret，可复制到另一台服务器）。"
-    );
-}
+    #[test]
+    fn cli_rejects_invalid_id() {
+        assert!(Cli::try_parse_from(["opendesk", "host", "--id", "123"]).is_err());
+    }
 
-fn print_service_help() {
-    println!(
-        "opendesk service — Windows 服务化（Phase A）\n\
-         \n\
-         用法: opendesk service <install|uninstall|start|stop|status|sas|run>\n\
-         \n\
-         说明:\n\
-           服务以 LocalSystem 运行，监控活动控制台会话，拉起用户会话 agent；\n\
-           agent 运行现有 host 并通过命名管道发送心跳。\n\
-           服务日志/回退目录 %ProgramData%\\opendesk；agent 数据目录 %APPDATA%\\opendesk。\n\
-           `sas` 本地触发 Ctrl+Alt+Del（SendSAS），需服务权限与系统策略允许。\n\
-         \n\
-         安装/卸载需要管理员权限；安装后需先配置用户数据目录下的 config.toml。"
-    );
-}
-
-fn print_agent_help() {
-    println!(
-        "opendesk agent — 由服务在用户会话中启动的主机 agent\n\
-         \n\
-         用法: opendesk agent --pipe <命名管道> [--data-dir <目录>]\n\
-         \n\
-         说明: 通常不直接运行；服务会自动传入 --pipe 和 --data-dir。\n\
-               agent 运行 host 并每 5 s 发送心跳，服务在无心跳/进程退出时重启。"
-    );
-}
-
-fn print_local_help() {
-    println!(
-        "opendesk local — 本机画面回环（M1）\n\
-         \n\
-         用法: opendesk local [选项]\n\
-         \n\
-         选项:\n\
-           --test-pattern   使用合成画面\n\
-           --display N      显示器序号（仅支持 0）\n\
-           --fps N          目标帧率，默认 20\n\
-           --max-width N    输出最大宽度，默认 1920\n\
-           --quality N      JPEG 质量 1-100，默认 70\n\
-           --strips N       条纹并行数 1-16，默认 4\n\
-           --headless SECS  无窗口运行并输出统计，低于 18 fps 时退出码 2"
-    );
+    #[test]
+    fn cli_parses_legacy_local_flags() {
+        let cli = Cli::try_parse_from([
+            "opendesk",
+            "--test-pattern",
+            "--headless",
+            "5",
+            "--fps",
+            "10",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.local.pipeline.test_pattern);
+        assert_eq!(cli.local.headless, Some(5.0));
+        assert_eq!(cli.local.pipeline.fps, Some(10.0));
+    }
 }

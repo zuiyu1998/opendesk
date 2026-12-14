@@ -111,7 +111,7 @@ powershell -ExecutionPolicy Bypass -File scripts/text-input-smoke.ps1  # target/
 powershell -ExecutionPolicy Bypass -File scripts/gui-connect-smoke.ps1 # target/gui-connected.png
 ```
 
-自动化测试（33 单元 + 7 集成，QUIC 直连回环；ID/中继集成测试随本地 ID 服务移除）：
+自动化测试（37 单元 + 7 集成，QUIC 直连回环；ID/中继集成测试随本地 ID 服务移除）：
 
 ```powershell
 cargo test --all-targets
@@ -163,7 +163,7 @@ cargo test --all-targets
 ## 检查
 
 ```bash
-cargo test              # 33 单元 + 7 集成（QUIC 回环）
+cargo test              # 37 单元 + 7 集成（QUIC 回环）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```

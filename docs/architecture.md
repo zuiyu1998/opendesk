@@ -83,6 +83,7 @@ flowchart LR
 | `image` 0.25 | JPEG 编解码、缩放 | 使用中（仅 `jpeg` 特性） |
 | `crossbeam-channel` 0.5 | 线程间有界通道 | 使用中 |
 | `anyhow` 1 | 错误上下文 | 使用中 |
+| `clap` 4（derive） | CLI 子命令、参数解析、帮助/版本与值校验 | 使用中 |
 | `windows-sys` 0.61 | GDI 抓屏、DPI、随机数、剪贴板 | 使用中（仅 Windows） |
 | `tokio` 1 | 异步运行时（QUIC、网络任务、定时器） | 使用中 |
 | `quinn` 0.11 | QUIC 传输 | 使用中（`runtime-tokio`、`rustls`、`ring`） |
