@@ -7,7 +7,7 @@
 | 操作系统 | Windows 10 1809+ / Windows 11；主机与客户端均需 Windows（GDI 捕获、WASAPI 回环与 Bevy 渲染） |
 | Rust | 1.97.1（仓库 `rust-toolchain.toml` 固定；Bevy 0.20.1 的 MSRV 为 1.97.1） |
 | 构建工具 | MSVC 工具链（Visual Studio Build Tools「使用 C++ 的桌面开发」），含 Windows SDK（`audiopus` 需要 C 编译器） |
-| GPU | 客户端预览/启动器窗口需要 Vulkan/DX12 驱动；主机、`id-server` 与 `--headless` 不需要 |
+| GPU | 客户端预览/启动器窗口需要 Vulkan/DX12 驱动；主机与 `--headless` 不需要 |
 | 端口 | 会话 UDP 47820，ID 服务 UDP 47821（均可用 `--port` 改）；跨机联调需放行防火墙 |
 | 音频 | 主机需有默认播放设备（WASAPI 回环采集系统声音）；客户端需有默认输出设备 |
 
@@ -66,10 +66,7 @@
 
 ```bash
 cargo build --release                 # 发布构建（性能验证请用 release）
-cargo test                            # 39 单元 + 10 集成测试（含打洞/TCP 中继）
-cargo test --test punch_session -- --nocapture
-cargo test --test relay_session -- --nocapture
-cargo test --test relay_tcp_session -- --nocapture
+cargo test                            # 33 单元 + 7 集成测试（QUIC 直连回环）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -80,14 +77,11 @@ cargo clippy --all-targets -- -D warnings
 # GUI：二合一启动器（主机共享 + 连接远程）
 cargo run --release
 
-# ID 服务（可选；按 ID 连接时需要）
-cargo run --release -- id-server --bind 0.0.0.0 --port 47821
-
-# 中继服务（跨 NAT/无公网入站；与 ID 服务共享 relay.secret）
+# 可选：中继服务（跨 NAT/无公网入站；需外部 ID 服务共享 relay.secret）
 # 默认 QUIC 47822 + TCP/TLS 47823；公网可把 tcp_port 配成 443
 cargo run --release -- relay --bind 0.0.0.0 --port 47822 --tcp-port 47823
-cargo run --release -- id-server --bind 0.0.0.0 --port 47821 --relay 127.0.0.1:47822
 
+# 按 ID/中继模式需要外部兼容的 ID 服务（本项目已移除本地 id-server）
 # 主机：注册 ID，采集系统声音；--relay 建立反向隧道
 cargo run --release -- host --bind 0.0.0.0 --port 47820 --id 123456789 \
   --id-server 127.0.0.1:47821 --relay 127.0.0.1:47822
@@ -124,15 +118,11 @@ cargo run --release -- local --test-pattern --headless 10
 | `--no-audio` / `--audio` | 关闭音频 / 强制开启（含 `--headless`） |
 | `--headless SECS` | 无 GUI 压测：连接后运行指定秒数，输出帧率/RTT/输入延迟/音频包速率/内存漂移 |
 
-| 参数（id-server） | 说明 | 默认 |
-| --- | --- | --- |
-| `--bind` / `--port` | 监听地址与端口（UDP/QUIC） | 0.0.0.0 / 47821 |
-
 快捷键：`F3` 统计叠加、`F11` 全屏、`F12` 返回启动器（CLI 直连时断开）、`R` 重连；
 启动器内 `Enter` 连接、点击输入框输入、`Ctrl+V` 粘贴、`Esc` 退出；远程画面 `F4` 切换远程音频。
 
 数据目录：`%APPDATA%\opendesk`（`config.toml`、`token`、`id`、`id.secret`、`cert.der`/`key.der`、
-`id-server/`、`pins`、`logs/`）；可用 `OPENDESK_HOME` 覆盖，便携运行或沙箱环境建议指到项目内目录。
+`pins`、`logs/`）；可用 `OPENDESK_HOME` 覆盖，便携运行或沙箱环境建议指到项目内目录。
 
 ## 5. M1 验收（本机管线）
 
@@ -191,7 +181,7 @@ cargo run --release -- connect 127.0.0.1:47820 \
 | AC-15 启动器 | 无参数运行 `opendesk` | 窗口出现两栏：本机 ID/令牌/状态 + 远程连接输入框；`复制 ID`/`复制令牌` 可用；`Esc` 退出 |
 | AC-15 共享开关 | 点「开始共享」/「停止共享」 | 状态变为共享中（端口 47820）/ 未共享；主机日志同步 |
 | AC-15 连接 | 右侧输入 `ID` 或 `ip:port` + 可选令牌，按 Enter/点「连接」 | 进入远程画面；F12 返回启动器 |
-| AC-16 ID 注册 | 启动 `id-server` 与 `host --id 123456789 --id-server ...` | 主机日志 `已注册 123456789 -> :47820`；GUI 状态显示「已注册」 |
+| AC-16 ID 注册 | 启动外部兼容 ID 服务与 `host --id 123456789 --id-server ...` | 主机日志 `已注册 123456789 -> :47820`；GUI 状态显示「已注册」 |
 | AC-16 按 ID 连接 | `connect 123456789 --id-server ...` | 通过 ID 解析并串流；`pins` 中键为 `id:123456789` |
 | AC-16 未知 ID | `connect 999999`（未注册） | 致命错误「ID 未注册或主机不在线」，不反复重试 |
 | AC-16 抢注 | 两个不同 `OPENDESK_HOME` 主机注册同一 ID | 第二个注册返回 `Conflict`，主机日志提示 |
@@ -201,12 +191,12 @@ cargo run --release -- connect 127.0.0.1:47820 \
 | AC-17 旧配置补段 | 用只含 `[host]/[client]/[log]` 的旧 config.toml 启动 | 启动后文件自动追加 `[audio]`（默认 enabled=true）、`[id]` 与 `[relay]`（默认 enabled=false），原内容不变 |
 | AC-17 关闭音频 | 主机 `--no-audio` 或客户端 `--no-audio` | 无音频包/无声音，画面与输入正常 |
 | AC-17 无音频设备 | 在无声卡/禁用播放设备的机器上启动主机 | 打印音频告警，会话继续出画面 |
-| AC-19 打洞直连 | 启动 ID 服务 + 主机（`--id`，不启用中继），客户端默认连接 | 客户端日志 `path="direct"`，F3 显示 `path: direct`；打洞信令集成测试 `punch_session` 覆盖 |
+| AC-19 打洞直连 | 启动外部 ID 服务 + 主机（`--id`，不启用中继），客户端默认连接 | 客户端日志 `path="direct"`，F3 显示 `path: direct`；本地 ID 服务已移除，改为手工验收 |
 | AC-20 自动回退 | 主机启用 `--relay`，客户端默认连接（或 `--no-direct`） | 直连失败/跳过时自动走中继，日志 `path="relay"`，画面/输入正常 |
-| AC-25 中继路径 | `relay` + `id-server --relay` + `host --relay` + `connect <ID> --relay --headless 8` | 客户端出画面/输入正常、0 断线；主机日志 `path="relay"`；中继日志 `已配对` |
+| AC-25 中继路径 | `relay` + 外部 `id-server`（兼容实现）+ `host --relay` + `connect <ID> --relay --headless 8` | 客户端出画面/输入正常、0 断线；主机日志 `path="relay"`；中继日志 `已配对` |
 | AC-26 中继票据 | 伪造/过期票据、角色或 session 不匹配、未启用中继 | 中继拒绝；直连路径不受影响 |
 | AC-24 长稳 | 30 min 直连压测（中继/TCP 回退另做短时冒烟） | 无内存持续增长、无会话泄漏；2026-12-13 实测 1800 s/36000 帧、0 断线，RSS 漂移 0.0%/0.2% |
-| AC-27 TCP 回退 | 中继 QUIC 地址不可达、TCP 地址可用 | 主机/客户端自动回退 TCP/TLS，日志 `path="relay-tcp"`；集成测试 `relay_tcp_session` 覆盖 |
+| AC-27 TCP 回退 | 中继 QUIC 地址不可达、TCP 地址可用 | 主机/客户端自动回退 TCP/TLS，日志 `path="relay-tcp"`；本地 ID 服务移除后改为手工验收 |
 | AC-28 IPv6 | 主机 `--bind ::`，客户端使用 IPv6 候选 | 监听/候选格式为 `[addr]:port`，直连或中继正常 |
 | AC-18 输入 | 启动器点击地址/令牌输入框并键入；Backspace 删除；`Ctrl+V` 粘贴 | 只接受过滤后的字符（地址/十六进制），长度受限，占位符/光标正常 |
 | AC-18 GUI 连接 | 预置 `[client].last_host/token` 后点「连接」 | 进入远程画面，F3 显示 fps/RTT/输入延迟；F12 返回启动器 |

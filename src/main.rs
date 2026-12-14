@@ -5,7 +5,6 @@
 //! opendesk                                           # 图形启动器（GUI）
 //! opendesk host [--bind ADDR] [--port N] [--id ID] [--no-audio] [--relay ADDR] ...
 //! opendesk connect <HOST:PORT|ID> [--token HEX] [--no-audio] [--relay] ...
-//! opendesk id-server [--bind ADDR] [--port N] [--relay ADDR]  # ID 服务
 //! opendesk relay [--bind ADDR] [--port N]                     # 中继服务
 //! opendesk service <install|start|stop|status|uninstall|run>  # Windows 服务
 //! opendesk agent --pipe NAME [--data-dir DIR]                 # 用户会话 agent（服务拉起）
@@ -15,7 +14,7 @@
 use anyhow::{Context, Result, bail};
 use opendesk::config::{Config, Store, valid_instance_id};
 use opendesk::{
-    ClientConfig, HostConfig, PipelineConfig, SourceKind, app, capture, client, host, ids, logging,
+    ClientConfig, HostConfig, PipelineConfig, SourceKind, app, capture, client, host, logging,
     pipeline, relay, service,
 };
 
@@ -40,7 +39,6 @@ fn main() -> Result<()> {
     match args.next().as_deref() {
         Some("host") => run_host(args, &config),
         Some("connect") => run_connect(args, &config),
-        Some("id-server") => run_id_server(args, &config, &store),
         Some("relay") => run_relay(args, &config, &store),
         Some("service") => run_service_command(args),
         Some("agent") => run_agent_command(args),
@@ -339,53 +337,6 @@ fn run_connect(mut args: impl Iterator<Item = String>, config: &Config) -> Resul
     }
 }
 
-fn run_id_server(
-    mut args: impl Iterator<Item = String>,
-    config: &Config,
-    store: &Store,
-) -> Result<()> {
-    let mut bind = "0.0.0.0".to_string();
-    let mut port = ids::DEFAULT_PORT;
-    let mut relay_enabled = config.relay.enabled;
-    let mut relay_addr = config.relay.server.clone();
-    // 端口可以沿用配置里的 [id].server（如 127.0.0.1:47821）；监听地址默认全网卡，
-    // 便于局域网客户端访问，可用 --bind 收窄。
-    if config.id.enabled
-        && let Some((_, configured)) = config.id.server.rsplit_once(':')
-        && let Ok(configured) = configured.parse::<u16>()
-    {
-        port = configured;
-    }
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bind" => bind = next_value(&mut args, "--bind")?,
-            "--port" => port = parse_value(&mut args, "--port")?,
-            "--relay" => {
-                relay_enabled = true;
-                relay_addr = next_value(&mut args, "--relay")?;
-            }
-            "--no-relay" => relay_enabled = false,
-            "-h" | "--help" => {
-                print_id_help();
-                return Ok(());
-            }
-            other => bail!("id-server 未知参数 {other}；使用 `opendesk id-server --help` 查看用法"),
-        }
-    }
-    let relay = if relay_enabled {
-        let tcp_addr = relay::tcp_addr_for(&relay_addr, config.relay.tcp_port);
-        Some(ids::IdRelay {
-            addr: relay_addr,
-            tcp_addr,
-            secret: store.relay_secret()?,
-        })
-    } else {
-        None
-    };
-    ids::run_server(bind, port, relay)
-}
-
 fn run_relay(mut args: impl Iterator<Item = String>, config: &Config, store: &Store) -> Result<()> {
     let mut bind = config.relay.bind.clone();
     let mut port = config.relay.port;
@@ -582,7 +533,6 @@ fn print_help() {
            opendesk                          打开图形启动器（主机共享 + 连接远程）\n\
            opendesk host [选项]              启动主机（被控端）\n\
            opendesk connect <ID|HOST:PORT>   连接主机（ID 或地址）\n\
-           opendesk id-server [选项]         启动 ID 服务（把数字 ID 解析成主机地址）\n\
            opendesk relay [选项]             启动中继服务（打洞失败时转发加密字节流）\n\
            opendesk service [子命令]         Windows 服务化（安装/启动/停止/状态）\n\
            opendesk agent --pipe NAME        由服务在用户会话中拉起的 agent\n\
@@ -592,13 +542,12 @@ fn print_help() {
          日志: 数据目录下 logs/opendesk.log（按天滚动）\n\
          \n\
          常用示例:\n\
-           opendesk id-server --bind 0.0.0.0 --port 47821 --relay 127.0.0.1:47822\n\
            opendesk relay --bind 0.0.0.0 --port 47822\n\
            opendesk host --id 123456789 --id-server 192.168.1.2:47821 --relay 192.168.1.2:47822\n\
            opendesk connect 123456789 --token <TOKEN> --relay\n\
          \n\
          窗口快捷键: F3 统计叠加 / F11 全屏 / F12 返回启动器（断开）/ R 重连\n\
-         子命令帮助: opendesk host --help / connect --help / id-server --help / local --help"
+         子命令帮助: opendesk host --help / connect --help / relay --help / local --help"
     );
 }
 
@@ -650,23 +599,6 @@ fn print_connect_help() {
            --headless SECS  无 GUI 压测模式：连接后运行指定秒数并输出帧率/延迟/内存统计\n\
          \n\
          快捷键: F3 统计叠加 / F11 全屏 / F12 断开 / R 重连"
-    );
-}
-
-fn print_id_help() {
-    println!(
-        "opendesk id-server — 启动 ID 服务（把 6–12 位数字 ID 解析成主机 ip:port）\n\
-         \n\
-         用法: opendesk id-server [选项]\n\
-         \n\
-         选项:\n\
-           --bind ADDR   监听地址，默认 0.0.0.0\n\
-           --port PORT   监听端口，默认 47821（UDP/QUIC）\n\
-           --relay ADDR  启用中继票据签发，并下发该中继地址（需与中继共享 relay.secret）\n\
-           --no-relay    关闭中继票据签发\n\
-         \n\
-         说明: ID 服务只做地址解析与中继票据签发，不承担认证；主机证书指纹仍由客户端 TOFU 固定。\n\
-              主机每 10 s 续约一次，租约 45 s；ID 由首个注册者的 secret 保护。"
     );
 }
 

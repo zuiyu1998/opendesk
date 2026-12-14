@@ -8,8 +8,9 @@
 >
 > - **图形启动器（GUI）**：无参数启动即为二合一界面——本机作为主机（ID / 令牌 / 共享开关 /
 >   复制）与连接远程（输入 ID 或 `ip:port` + 令牌），连上后全屏串流，F12 返回。
-> - **按 ID 连接**：`opendesk id-server` + 主机的 9 位数字 ID，客户端只需输入 ID；
->   证书指纹仍按 `id:<ID>` 固定（TOFU），ID 服务只做地址解析。
+> - **按 ID 连接**：主机的 9 位数字 ID + 外部兼容 `opendesk-id/1` 的 ID 服务；
+>   客户端只需输入 ID；证书指纹仍按 `id:<ID>` 固定（TOFU），ID 服务只做地址解析。
+>   本项目不再内置 `id-server`，按 ID/中继模式需自行部署兼容服务。
 > - **系统音频**：主机 WASAPI 回环采集系统声音 → Opus 48 kHz 立体声 → 客户端 cpal 播放。
 > - **中继/隧道（Phase 2/3）**：`opendesk relay` + 主机反向隧道；客户端默认先打洞/直连，
 >   `direct_timeout_ms` 后自动切中继（F3 显示 `path: direct|relay`）。中继只转发密文，
@@ -24,13 +25,12 @@
 # 图形启动器（推荐）：左侧开始共享，右侧输入对方 ID 或地址连接
 cargo run --release
 
-# 可选：ID 服务（局域网内一台机器跑一次即可）
-cargo run --release -- id-server --bind 0.0.0.0 --port 47821
-
-# 可选：中继服务（跨 NAT/无公网入站时；需与 ID 服务共享 relay.secret）
+# 可选：中继服务（跨 NAT/无公网入站时；需外部 ID 服务共享 relay.secret）
 # QUIC 47822 + TCP/TLS 47823；公网可把 tcp_port 配成 443
 cargo run --release -- relay --bind 0.0.0.0 --port 47822 --tcp-port 47823
-cargo run --release -- id-server --bind 0.0.0.0 --port 47821 --relay 127.0.0.1:47822
+
+# 按 ID/中继模式需要外部兼容的 ID 服务（本项目已移除本地 id-server）
+# 主机/客户端通过 --id-server 指向它；纯 ip:port 直连不需要。
 
 # 主机（被控端）：打印配对令牌、ID、证书指纹与监听地址
 cargo run --release -- host --bind 0.0.0.0 --port 47820 \
@@ -83,16 +83,15 @@ cargo run --release -- local --test-pattern --headless 10  # < 18 fps 时退出�
 - 音频在配置中默认启用：`[audio] enabled = true`、`bitrate_kbps = 48`（16–256）。改成
   `enabled = false` 可关闭主机采集/客户端播放；旧版生成的 config.toml 启动时会自动补上
   `[audio]` / `[id]` 段（保留原内容）。
-- 中继默认关闭：`[relay] enabled = false`。启用后主机按 `[relay].server` 连中继；ID 服务需用
-  `--relay <地址>` 启动并签发中继票据；客户端默认直连/打洞优先、失败自动中继。
+- 中继默认关闭：`[relay] enabled = false`。启用后主机按 `[relay].server` 连中继；外部 ID 服务需
+  签发中继票据；客户端默认直连/打洞优先、失败自动中继。
   `[relay].tcp_port`（默认 47823，公网可设 443）提供 UDP 被封时的 TCP/TLS 回退；
   `[connection]` 可调 `prefer_direct/direct_timeout_ms/relay_timeout_ms`。
   ID 服务与中继必须共享数据目录下的 `relay.secret`。
 - 日志：`%APPDATA%\opendesk\logs\opendesk.log.YYYY-MM-DD`（按天滚动），包含 `session_id`、
   对端地址与错误信息；同时输出到 stderr。
 - 数据文件：`token`（配对令牌）、`id` / `id.secret`（本机连接 ID 与注册 secret）、
-  `cert.der`/`key.der`（自签证书）、`id-server/`（ID 服务证书）、`pins`（客户端固定指纹，
-  按 ID 连接时键为 `id:<ID>`）。
+  `cert.der`/`key.der`（自签证书）、`pins`（客户端固定指纹，按 ID 连接时键为 `id:<ID>`）。
 - 若 `%APPDATA%` 不可写（受限终端/沙箱），程序会回退到 exe 同目录的 `.opendesk` 或当前目录
   `.opendesk` 并打印警告；可用 `OPENDESK_HOME` 显式指定。
 
@@ -112,13 +111,10 @@ powershell -ExecutionPolicy Bypass -File scripts/text-input-smoke.ps1  # target/
 powershell -ExecutionPolicy Bypass -File scripts/gui-connect-smoke.ps1 # target/gui-connected.png
 ```
 
-自动化测试（39 单元 + 10 集成，含打洞、QUIC 中继与 TCP 回退）：
+自动化测试（33 单元 + 7 集成，QUIC 直连回环；ID/中继集成测试随本地 ID 服务移除）：
 
 ```powershell
 cargo test --all-targets
-cargo test --test punch_session -- --nocapture       # ID 控制 + 打洞信令 + 自动直连
-cargo test --test relay_session -- --nocapture       # ID + QUIC 中继 + 反向隧道 + 客户端中继
-cargo test --test relay_tcp_session -- --nocapture   # QUIC 不可达时的 TCP/TLS 回退
 ```
 
 ## 环境
@@ -129,7 +125,7 @@ cargo test --test relay_tcp_session -- --nocapture   # QUIC 不可达时的 TCP/
 | Bevy | 0.20.1（`--no-default-features`，2D/UI/窗口/系统字体） |
 | 文本输入 | 社区 crate `bevy_text_edit` 0.10.1（依赖锁定 `bevy_auto_timer` 0.5.0） |
 | 传输 | QUIC（quinn 0.11）+ TLS 1.3（rustls 0.23/ring），UDP 47820 |
-| ID 服务 | QUIC + TLS 1.3，ALPN `opendesk-id/1`，UDP 47821；可选签发中继票据 |
+| ID 服务 | 外部兼容 QUIC + TLS 1.3，ALPN `opendesk-id/1`，UDP 47821；本项目不再内置 id-server |
 | 中继 | QUIC + TLS 1.3，ALPN `opendesk-relay/1`，UDP 47822；TCP/TLS 47823（可配 443）回退；字节流配对 + 嵌套 TLS |
 | 音频 | WASAPI 0.28 回环采集、audiopus 0.2（Opus）、cpal 0.18 播放 |
 | 注入 | enigo 0.6 |
@@ -167,7 +163,7 @@ cargo test --test relay_tcp_session -- --nocapture   # QUIC 不可达时的 TCP/
 ## 检查
 
 ```bash
-cargo test              # 39 单元 + 10 集成（QUIC 回环 / 打洞 / QUIC/TCP 中继）
+cargo test              # 33 单元 + 7 集成（QUIC 回环）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```

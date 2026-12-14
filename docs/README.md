@@ -8,7 +8,7 @@
 - 语言 / 工具链：Rust 1.97.1（`rust-toolchain.toml` 固定），`edition 2024`。
 - 客户端 UI/渲染：Bevy 0.20.1（最小特性集），见 [architecture.md](architecture.md#4-依赖选型)。
 - 传输：QUIC（quinn）+ TLS 1.3（rustls/ring），自签证书 + SHA-256 指纹 TOFU。
-- ID 服务：独立 QUIC 端点（ALPN `opendesk-id/1`），把 6–12 位数字 ID 解析成主机地址。
+- ID 服务：外部兼容 `opendesk-id/1` 的 QUIC 服务；本项目保留客户端协议，不内置 id-server。
 - 音频：WASAPI 回环采集 → Opus 48 kHz 立体声 → cpal 播放。
 - 当前状态：**0.0.1 已完成**——在 M0–M4（画面、输入、QUIC 会话、TOML 配置、滚动日志、
   单会话 Busy、无头压测、打包）之上，新增图形启动器、按 ID 连接与系统音频。
@@ -20,7 +20,7 @@
 | [mvp.md](mvp.md) | MVP 范围、SLO、用户流程、验收标准（含实测记录）、里程碑、风险与开放问题 |
 | [protocol.md](protocol.md) | 会话协议 v5：QUIC/TLS、认证与指纹固定、消息定义、音频、安全模型（ID/中继见统一文档） |
 | [server/README.md](server/README.md) | **服务器功能总览**：角色、架构、连接路径、阶段状态与验收摘要 |
-| [server/id-service.md](server/id-service.md) | ID 服务：地址解析、租约/secret、中继票据、Control/Punch 信令 |
+| [server/id-service.md](server/id-service.md) | ID 服务协议（外部实现参考）：地址解析、租约/secret、中继票据、Control/Punch 信令 |
 | [server/relay-service.md](server/relay-service.md) | 中继服务：QUIC/TCP、会话配对、嵌套 TLS、限速/指标 |
 | [server/tunnel.md](server/tunnel.md) | 隧道与打洞：候选、打洞流程、直连优先、自动中继回退 |
 | [server/deployment.md](server/deployment.md) | 部署与验收：配置、CLI、端口、relay.secret、安全、测试/长稳 |

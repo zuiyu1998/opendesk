@@ -16,7 +16,7 @@ flowchart LR
         INJ["输入注入<br/>enigo"]
     end
     TR["QUIC + TLS 1.3<br/>opendesk/1<br/>指纹 TOFU"]
-    IDS["ID 服务<br/>opendesk id-server<br/>ALPN opendesk-id/1"]
+    IDS["外部兼容 ID 服务<br/>ALPN opendesk-id/1"]
     subgraph C["客户端（GUI / connect）"]
         DE["解帧"] --> DEC["条纹解码 + 拼合"]
         DEC --> TEX["Bevy Image 纹理"]
@@ -44,8 +44,10 @@ flowchart LR
     ID 或 `ip:port` + 令牌后连接，连上即切到全屏远程画面，F12 返回启动器。
   - `opendesk host [...]`：纯后台主机（无窗口）。
   - `opendesk connect <ID|HOST:PORT>`：直接进入远程画面（F12 断开、R 重连）。
-  - `opendesk id-server [...]`：ID 服务。
+  - `opendesk relay [...]`：中继服务。
+  - `opendesk service [...]` / `opendesk agent [...]`：Windows 服务化。
   - `opendesk local [...]`：本机画面回环（M1 验证用；也保留 `--test-pattern --headless` 旧形式）。
+  - 本地 `id-server` 已移除；按 ID/中继模式需外部兼容 ID 服务。
 - **GUI 不阻塞主机/客户端网络**：主机在后台线程运行，GUI 通过 `HostHandle::stop` 停止；
   客户端会话在独立线程运行，GUI 通过事件通道更新状态。
 - **客户端使用 Bevy**：窗口、渲染、输入、启动器与叠加层全部由 Bevy ECS 驱动。
@@ -66,7 +68,7 @@ flowchart LR
 | `transport` | QUIC/TLS 配置、证书与指纹、ALPN、消息分帧 | 完成 |
 | `host` | QUIC 监听、认证与限速、单会话 Busy、采集/编码/发送、音频、Ping/Pong、输入应用、Stats、可停止句柄与事件 | 完成 |
 | `client` | QUIC 连接、TOFU、按 ID 解析目标、接收与解码、音频播放、输入上行、心跳、自动重连、无头压测 | 完成 |
-| `ids` | ID 服务（注册/查询/租约）、主机注册线程、客户端查询（含异步版本） | 新增 |
+| `ids` | ID 客户端协议（注册/查询/Control/票据）；本地 ID 服务端已移除 | 新增 |
 | `audio` | Opus 编解码、立体声重采样、WASAPI 回环采集、cpal 播放与有界环形缓冲 | 新增 |
 | `clipboard` | Windows 剪贴板读写（GUI 粘贴令牌 / 复制 ID） | 新增 |
 | `app` | Bevy 窗口：二合一启动器、远程画面、输入采集、F3/F11/F12/R、状态叠加；文本输入用社区 crate `bevy_text_edit` | 完成 |
@@ -168,8 +170,8 @@ Bevy 主线程（ECS）
 ID 服务、中继服务、打洞信令、票据与部署的完整内容统一见
 [server/README.md](server/README.md)。
 
-- **ID 服务**：独立 QUIC Endpoint（`opendesk-id/1`），内存表 `ID -> {ip, port, secret,
-  relay_session, public_addr}`，租约 45 s；负责地址解析、中继票据与打洞通知。
+- **ID 服务（外部实现）**：兼容 `opendesk-id/1` 的 QUIC Endpoint；本项目只保留客户端协议
+  （注册、查询、Control、票据），不再内置 `opendesk id-server`。
 - **中继服务**：QUIC（47822）+ TCP/TLS（47823，可配 443）双监听；按 `session_id` 配对
   主机反向隧道与客户端，只转发字节；主机/客户端在配对流内做嵌套 TLS。
 - 同一 ID 租约内只接受同一 secret；续约保留 `relay_session`；中继会话超限/带宽上限可配。
@@ -225,7 +227,7 @@ ID 服务、中继服务、打洞信令、票据与部署的完整内容统一�
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/main.rs` | CLI：GUI/ host / connect / id-server / local |
+| `src/main.rs` | CLI：GUI / host / connect / relay / service / agent / local |
 | `src/lib.rs` | 库入口，导出模块与配置类型 |
 | `src/capture.rs` | `FrameSource`、合成画面、GDI 捕获 |
 | `src/encode.rs` / `src/decode.rs` | 条纹并行 JPEG 编码 / 解码拼合 |
@@ -235,7 +237,7 @@ ID 服务、中继服务、打洞信令、票据与部署的完整内容统一�
 | `src/transport.rs` | QUIC/TLS 配置、证书与指纹、ALPN 参数化 |
 | `src/host.rs` | 主机监听、认证、串流、音频、输入应用、可停止句柄 |
 | `src/client.rs` | 客户端连接、TOFU、按 ID 解析、接收、音频播放、输入上行、重连 |
-| `src/ids.rs` | ID 服务、主机注册、客户端查询 |
+| `src/ids.rs` | ID 客户端协议：主机注册、客户端查询、Control/打洞/票据 |
 | `src/audio.rs` | Opus 编解码、重采样、WASAPI 回环、cpal 播放 |
 | `src/clipboard.rs` | Windows 剪贴板读写 |
 | `src/inject.rs` | `enigo` 注入与按键释放 |
@@ -254,7 +256,6 @@ ID 服务、中继服务、打洞信令、票据与部署的完整内容统一�
 | `id` | 本机 9 位连接 ID（首次运行生成） |
 | `id.secret` | ID 注册 secret（64 位十六进制，防抢注） |
 | `cert.der` / `key.der` | 主机自签证书与私钥（DER） |
-| `id-server/cert.der` / `key.der` | ID 服务自签证书与私钥 |
 | `pins` | 客户端固定的证书指纹，每行 `addr fingerprint`；按 ID 连接时 `addr` 为 `id:<ID>` |
 | `config.toml` | 主机/客户端/ID/音频/日志配置（命令行优先） |
 | `logs/opendesk.log.YYYY-MM-DD` | 每日滚动日志（session_id、peer、错误） |
@@ -266,7 +267,9 @@ opendesk                                                        # GUI 启动器
 opendesk host [--test-pattern] [--id ID] [--id-server ADDR] [--no-id] [--no-audio]
 opendesk connect <ID|HOST:PORT> [--token HEX] [--id-server ADDR] [--no-audio] [--reset-pin]
 opendesk connect ... --headless SECS [--audio]                  # 无头压测
-opendesk id-server [--bind ADDR] [--port 47821]
+opendesk relay [--bind ADDR] [--port 47822] [--tcp-port 47823]
+opendesk service <install|start|stop|status|sas|run>           # Windows 服务化
+# 本地 id-server 已移除；按 ID/中继模式需外部兼容 ID 服务。
 ```
 
 配置文件在首次运行时自动生成；命令行参数优先，`OPENDESK_HOME` 可覆盖数据目录。

@@ -99,7 +99,7 @@
   `max_bandwidth_mbps` 每会话带宽上限与 `max_sessions` 并发上限。
 - **指标**：`RelayHandle::metrics()` 返回 active/total/bytes；日志记录 TCP/QUIC 回退与配对。
 - **测试**：新增 `tests/relay_tcp_session.rs`（QUIC 地址不可达时 TCP 回退），
-  当前 39 单元 + 10 集成测试。
+  当前 33 单元 + 7 集成测试。
 - **30 min 直连长稳**：`scripts/soak.ps1 -Minutes 30` 通过：1800 s / 36000 帧（20.0 fps）、
   音频 50 包/秒、0 断线；主机 RSS 前/后段中位数 29.6/29.6 MB（0.0%），
   客户端 20.5/20.5 MB（0.2%）；TCP 中继回退另做短时冒烟。
@@ -136,11 +136,21 @@
   ID 服务注册 → 客户端按 ID 连接成功（RTT 0.2 ms）。
 - GUI 冒烟：`scripts/gui-capture.ps1` 让 Bevy 自截图 `target/gui-launcher.png`（2360×1360，
   含中文，两栏布局与按钮/输入框正常）。
-- **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.4 MB），`opendesk.exe` SHA256
-  `d76bb49ffe0ab658283fde92bf11f389a22c0239d78fed00059fb912bb67ab39`；内含 README、
+- **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.3 MB），`opendesk.exe` SHA256
+  `9b1a70372f66b955f8d9d4bb71453d85427b479f221a0c79dcd69fe7c7fa81ce`；内含 README、
   `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
 
 ## [Unreleased]
+
+### 移除（2026-12-14）
+
+- **移除本地 `opendesk id-server` 实现**：删除 `ids::start_server/run_server`、服务端状态机、
+  `IdServer/IdRelay`、`opendesk id-server` 子命令与相关本地测试。
+- 保留 `opendesk-id/1` 客户端协议（主机注册、客户端查询、Control、打洞/中继票据获取）；
+  按 ID/中继模式需连接外部兼容 ID 服务，纯 `ip:port` 直连不受影响。
+- 随本地 ID 服务移除，删除依赖它的 `punch_session`、`relay_session`、`relay_tcp_session`
+  集成测试；当前 33 单元 + 7 集成测试（`m2_session` 直连 QUIC 回环）。
+- 文档标记 ID 服务协议仅供外部实现参考；README/架构/开发指南不再提供 `id-server` 命令。
 
 ### 新增（服务化 Phase C，2026-12-14）
 
