@@ -68,6 +68,8 @@ pub struct HostConfig {
     pub events: Option<Sender<HostEvent>>,
     /// 停止信号（GUI 使用；`None` 表示只能 Ctrl+C 结束）
     pub stop: Option<Arc<AtomicBool>>,
+    /// 远程 Ctrl+Alt+End → 服务 SendSAS 的回调通道（agent 服务模式使用）
+    pub sas_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 impl Default for HostConfig {
@@ -89,6 +91,7 @@ impl Default for HostConfig {
             relay_tcp: None,
             events: None,
             stop: None,
+            sas_tx: None,
         }
     }
 }
@@ -935,6 +938,7 @@ async fn serve_session(
         let stop_notify = Arc::clone(&stop_notify);
         let last_input = Arc::clone(&last_input);
         let inject_enabled = config.inject;
+        let sas_tx = config.sas_tx.clone();
         async move {
             read_control(
                 reader,
@@ -943,6 +947,7 @@ async fn serve_session(
                 ctrl_tx,
                 stop,
                 stop_notify,
+                sas_tx,
             )
             .await;
         }
@@ -1018,6 +1023,10 @@ async fn serve_session(
     Ok(())
 }
 
+fn is_sas_shortcut(key: &protocol::Key, pressed: bool, ctrl: bool, alt: bool) -> bool {
+    matches!(key, protocol::Key::End) && pressed && ctrl && alt
+}
+
 async fn read_control<R: tokio::io::AsyncRead + Send + Unpin>(
     mut recv: R,
     inject_enabled: bool,
@@ -1025,8 +1034,11 @@ async fn read_control<R: tokio::io::AsyncRead + Send + Unpin>(
     ctrl_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
+    sas_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 ) {
     let mut sink = inject::open(inject_enabled);
+    let mut ctrl_down = false;
+    let mut alt_down = false;
     loop {
         let payload = match transport::read_message(&mut recv).await {
             Ok(payload) => payload,
@@ -1038,7 +1050,33 @@ async fn read_control<R: tokio::io::AsyncRead + Send + Unpin>(
                 let _ = ctrl_tx.try_send(pong);
             }
             Ok(ClientMsg::Input { seq, event }) => {
-                sink.apply(&event);
+                let mut consumed = false;
+                match &event {
+                    protocol::InputEvent::Key { key, pressed } => {
+                        use protocol::Key;
+                        match key {
+                            Key::ControlLeft | Key::ControlRight => ctrl_down = *pressed,
+                            Key::AltLeft | Key::AltRight => alt_down = *pressed,
+                            // RDP 习惯：Ctrl+Alt+End 等价 Ctrl+Alt+Del；agent 模式下
+                            // 转成服务 SendSAS，而不是注入本地 End。
+                            Key::End if is_sas_shortcut(key, *pressed, ctrl_down, alt_down) => {
+                                if let Some(tx) = &sas_tx {
+                                    let _ = tx.send(());
+                                    consumed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    protocol::InputEvent::ReleaseAll => {
+                        ctrl_down = false;
+                        alt_down = false;
+                    }
+                    _ => {}
+                }
+                if !consumed {
+                    sink.apply(&event);
+                }
                 last_input.store(seq, Ordering::Relaxed);
             }
             Ok(ClientMsg::Bye { reason }) => {
@@ -1231,5 +1269,19 @@ fn push_latest<T>(tx: &Sender<T>, rx: &Receiver<T>, mut value: T) -> bool {
             }
             Err(TrySendError::Disconnected(_)) => return dropped,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_alt_end_maps_to_sas() {
+        assert!(is_sas_shortcut(&protocol::Key::End, true, true, true));
+        assert!(!is_sas_shortcut(&protocol::Key::End, false, true, true));
+        assert!(!is_sas_shortcut(&protocol::Key::End, true, false, true));
+        assert!(!is_sas_shortcut(&protocol::Key::End, true, true, false));
+        assert!(!is_sas_shortcut(&protocol::Key::Delete, true, true, true));
     }
 }

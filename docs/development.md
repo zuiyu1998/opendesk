@@ -66,7 +66,7 @@
 
 ```bash
 cargo build --release                 # 发布构建（性能验证请用 release）
-cargo test                            # 38 单元 + 10 集成测试（含打洞/TCP 中继）
+cargo test                            # 39 单元 + 10 集成测试（含打洞/TCP 中继）
 cargo test --test punch_session -- --nocapture
 cargo test --test relay_session -- --nocapture
 cargo test --test relay_tcp_session -- --nocapture

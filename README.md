@@ -59,7 +59,8 @@ cargo run --release -- local --test-pattern --headless 10  # < 18 fps 时退出�
 ```
 
 窗口快捷键：`F3` 统计叠加（fps/带宽/RTT/输入延迟/音频包速率）、`F4` 远程音频静音/恢复、
-`F11` 全屏、`F12` 返回启动器（CLI 直连时断开）、`R` 重连；
+`F11` 全屏、`F12` 返回启动器（CLI 直连时断开）、`R` 重连；服务模式下 `Ctrl+Alt+End`
+触发远程 Ctrl+Alt+Del（SendSAS）；
 启动器内 `Enter` 连接、点击输入框输入、`Ctrl+V` 粘贴令牌、`Esc` 退出。
 
 ## 功能
@@ -111,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File scripts/text-input-smoke.ps1  # target/
 powershell -ExecutionPolicy Bypass -File scripts/gui-connect-smoke.ps1 # target/gui-connected.png
 ```
 
-自动化测试（38 单元 + 10 集成，含打洞、QUIC 中继与 TCP 回退）：
+自动化测试（39 单元 + 10 集成，含打洞、QUIC 中继与 TCP 回退）：
 
 ```powershell
 cargo test --all-targets
@@ -166,7 +167,7 @@ cargo test --test relay_tcp_session -- --nocapture   # QUIC 不可达时的 TCP/
 ## 检查
 
 ```bash
-cargo test              # 38 单元 + 10 集成（QUIC 回环 / 打洞 / QUIC/TCP 中继）
+cargo test              # 39 单元 + 10 集成（QUIC 回环 / 打洞 / QUIC/TCP 中继）
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```

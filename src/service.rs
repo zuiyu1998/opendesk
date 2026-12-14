@@ -48,12 +48,13 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree, WAIT_OBJECT_0};
     use windows_sys::Win32::Security::Authentication::Identity::SendSAS;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        DuplicateTokenEx, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SecurityImpersonation,
-        SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-        TokenPrimary, TokenSessionId,
+        DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::RemoteDesktop::{
@@ -357,7 +358,8 @@ mod windows_impl {
             "{PIPE_PREFIX}{}",
             config::hex_encode(&config::random_bytes(8))
         );
-        let (heartbeat, stop_tx) = start_pipe_server(&pipe, session)?;
+        let allowed_sid = token_user_sid(token.0);
+        let (heartbeat, stop_tx) = start_pipe_server(&pipe, session, allowed_sid.as_deref())?;
 
         let exe = std::env::current_exe().context("读取当前 exe 路径失败")?;
         let command = format!(
@@ -403,11 +405,59 @@ mod windows_impl {
         })
     }
 
-    fn create_secure_pipe(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
-        // SYSTEM/Administrators/交互用户可连接；随机管道名 + 客户端校验再兜底。
-        let sddl: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)\0"
-            .encode_utf16()
-            .collect();
+    fn token_user_sid(token: HANDLE) -> Option<String> {
+        let mut size = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size);
+        }
+        if size == 0 {
+            return None;
+        }
+        let words = (size as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let mut returned = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                size,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        let mut string_sid: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut string_sid) };
+        if ok == 0 || string_sid.is_null() {
+            return None;
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *string_sid.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let sid =
+            unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length)) };
+        unsafe {
+            let _ = LocalFree(string_sid as _);
+        }
+        Some(sid)
+    }
+
+    fn create_secure_pipe(
+        pipe_name: &str,
+        allowed_sid: Option<&str>,
+    ) -> std::io::Result<NamedPipeServer> {
+        // SYSTEM/Administrators + 目标用户 SID；没有 SID 时回退到交互用户。
+        let sddl = match allowed_sid {
+            Some(sid) => format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})\0"),
+            None => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)\0".to_string(),
+        };
+        let sddl: Vec<u16> = sddl.encode_utf16().collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut size = 0u32;
         let converted = unsafe {
@@ -419,7 +469,7 @@ mod windows_impl {
             )
         };
         if converted == 0 {
-            return ServerOptions::new().create(pipe_name);
+            return Err(std::io::Error::last_os_error());
         }
         let mut attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -480,10 +530,12 @@ mod windows_impl {
     fn start_pipe_server(
         pipe_name: &str,
         expected_session: u32,
+        allowed_sid: Option<&str>,
     ) -> Result<(Arc<Mutex<Instant>>, tokio::sync::mpsc::Sender<()>)> {
         let heartbeat = Arc::new(Mutex::new(Instant::now()));
         let heartbeat_for_thread = Arc::clone(&heartbeat);
         let pipe_name = pipe_name.to_string();
+        let allowed_sid = allowed_sid.map(str::to_string);
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<()>(1);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
@@ -501,7 +553,7 @@ mod windows_impl {
                     }
                 };
                 runtime.block_on(async move {
-                    let server = match create_secure_pipe(&pipe_name) {
+                    let server = match create_secure_pipe(&pipe_name, allowed_sid.as_deref()) {
                         Ok(server) => server,
                         Err(err) => {
                             let _ = ready_tx.send(Err(anyhow::anyhow!("创建命名管道失败: {err}")));
@@ -525,7 +577,13 @@ mod windows_impl {
                             result = reader.read(&mut buffer) => {
                                 match result {
                                     Ok(0) | Err(_) => break,
-                                    Ok(_) => {
+                                    Ok(read) => {
+                                        if buffer[..read].windows(3).any(|part| part == b"SAS") {
+                                            info!("收到 agent SAS 请求，调用 SendSAS");
+                                            unsafe {
+                                                SendSAS(0);
+                                            }
+                                        }
                                         if let Ok(mut seen) = heartbeat_for_thread.lock() {
                                             *seen = Instant::now();
                                         }
@@ -664,6 +722,7 @@ mod windows_impl {
         let _log_guard = logging::init(&config.log.level, &config.log_dir(&store)).ok();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let (sas_tx, sas_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let id = if config.id.enabled {
             Some(store.instance_id()?)
         } else {
@@ -706,11 +765,12 @@ mod windows_impl {
             },
             events: None,
             stop: Some(Arc::clone(&stop)),
+            sas_tx: Some(sas_tx),
         };
         let handle = host::start_with_store(store, host_config).context("agent 启动 host 失败")?;
         info!(id = ?id, data_dir = %data_dir.display(), "agent 已启动 host");
 
-        let pipe_result = run_pipe_client(&pipe_name, &stop);
+        let pipe_result = run_pipe_client(&pipe_name, &stop, sas_rx);
         stop.store(true, Ordering::SeqCst);
         handle.stop();
         let join_result = handle.join();
@@ -718,7 +778,11 @@ mod windows_impl {
         join_result
     }
 
-    fn run_pipe_client(pipe_name: &str, stop: &AtomicBool) -> Result<()> {
+    fn run_pipe_client(
+        pipe_name: &str,
+        stop: &AtomicBool,
+        mut sas_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -758,15 +822,25 @@ mod windows_impl {
                 }
             });
             writer.write_all(b"READY\n").await?;
+            let mut ticker = tokio::time::interval(Duration::from_secs(5));
             loop {
                 if stop.load(Ordering::SeqCst) || remote_stop.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Err(err) = writer.write_all(b"PING\n").await {
-                    reader_task.abort();
-                    return Err(anyhow::anyhow!("服务心跳失败: {err}"));
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Err(err) = writer.write_all(b"PING\n").await {
+                            reader_task.abort();
+                            return Err(anyhow::anyhow!("服务心跳失败: {err}"));
+                        }
+                    }
+                    Some(()) = sas_rx.recv() => {
+                        if let Err(err) = writer.write_all(b"SAS\n").await {
+                            reader_task.abort();
+                            return Err(anyhow::anyhow!("SAS 请求发送失败: {err}"));
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(5)).await;
             }
             reader_task.abort();
             Ok(())

@@ -47,6 +47,7 @@ fn host_config() -> HostConfig {
         relay_tcp: None,
         events: None,
         stop: None,
+        sas_tx: None,
     }
 }
 

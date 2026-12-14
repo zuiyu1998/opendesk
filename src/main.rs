@@ -101,6 +101,7 @@ fn run_launcher(config: &Config, store: &Store) -> Result<()> {
         },
         events: None,
         stop: None,
+        sas_tx: None,
     };
     let client = ClientConfig {
         addr: config.client.last_host.clone().unwrap_or_default(),
@@ -183,6 +184,7 @@ fn run_host(mut args: impl Iterator<Item = String>, config: &Config) -> Result<(
         },
         events: None,
         stop: None,
+        sas_tx: None,
     };
     let mut no_auth = false;
 

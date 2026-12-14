@@ -65,6 +65,7 @@ fn punch_signaling_connects_direct_and_reports_path() {
         relay_tcp: None,
         events: None,
         stop: Some(Arc::clone(&host_stop)),
+        sas_tx: None,
     };
     let host = host::start_with_store(host_store, config).unwrap();
 

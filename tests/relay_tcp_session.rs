@@ -45,6 +45,7 @@ fn host_config(id_server: String, relay: String, relay_tcp: String) -> HostConfi
         relay_tcp: Some(relay_tcp),
         events: None,
         stop: None,
+        sas_tx: None,
     }
 }
 

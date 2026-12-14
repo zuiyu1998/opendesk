@@ -99,7 +99,7 @@
   `max_bandwidth_mbps` 每会话带宽上限与 `max_sessions` 并发上限。
 - **指标**：`RelayHandle::metrics()` 返回 active/total/bytes；日志记录 TCP/QUIC 回退与配对。
 - **测试**：新增 `tests/relay_tcp_session.rs`（QUIC 地址不可达时 TCP 回退），
-  当前 38 单元 + 10 集成测试。
+  当前 39 单元 + 10 集成测试。
 - **30 min 直连长稳**：`scripts/soak.ps1 -Minutes 30` 通过：1800 s / 36000 帧（20.0 fps）、
   音频 50 包/秒、0 断线；主机 RSS 前/后段中位数 29.6/29.6 MB（0.0%），
   客户端 20.5/20.5 MB（0.2%）；TCP 中继回退另做短时冒烟。
@@ -136,11 +136,20 @@
   ID 服务注册 → 客户端按 ID 连接成功（RTT 0.2 ms）。
 - GUI 冒烟：`scripts/gui-capture.ps1` 让 Bevy 自截图 `target/gui-launcher.png`（2360×1360，
   含中文，两栏布局与按钮/输入框正常）。
-- **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.3 MB），`opendesk.exe` SHA256
-  `6546a9961b272e54e979d9665e1bc94128a4e8cf452b831a8c38d281d5afa18a`；内含 README、
+- **发布物**：`dist/opendesk-0.0.1-win64.zip`（24.4 MB），`opendesk.exe` SHA256
+  `d76bb49ffe0ab658283fde92bf11f389a22c0239d78fed00059fb912bb67ab39`；内含 README、
   `config.example.toml`、`docs/` 与 `SHA256SUMS.txt`。
 
 ## [Unreleased]
+
+### 新增（服务化 Phase C，2026-12-14）
+
+- 远程 SAS：客户端按 `Ctrl+Alt+End` 时，主机不注入本地 End，而是通过 agent 管道发送 `SAS`，
+  由服务调用 `SendSAS` 触发 Ctrl+Alt+Del；仍受系统策略/安全桌面权限限制。
+- IPC ACL 收紧：命名管道 SDDL 从“交互用户”改为 `SYSTEM + Administrators + 目标用户 SID`；
+  SID 从 agent 令牌读取，查询失败才回退交互用户；保留 PID 会话/路径校验。
+- 新增单元测试 `ctrl_alt_end_maps_to_sas`（39 单元）。
+- 仍未完成：Winlogon/UAC 安全桌面完整操作、多会话、自动更新、进程签名/消息认证。
 
 ### 新增（服务化 Phase B，2026-12-14）
 
